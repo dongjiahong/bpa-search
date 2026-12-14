@@ -1,0 +1,802 @@
+#!/usr/bin/env python3
+"""
+Lightweight local HTTP backend for BPA Chart Encyclopedia:
+- Read-only full-text + optional offline EmbeddingGemma 2 vector search (data/bpa.db + vectors_text.f16)
+- Separate persistent user study store (data/user_notes.db) for PDF annotations, bookmarks, and notes
+- Zero-resident-memory MuPDF single-page rendering (`mutool draw`) with bounded LRU cache
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sqlite3
+import subprocess
+import threading
+import time
+from collections import OrderedDict
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+DATA_DIR = ROOT_DIR / "data"
+DB_PATH = DATA_DIR / "bpa.db"
+USER_DB_PATH = DATA_DIR / "user_notes.db"
+VECTORS_PATH = DATA_DIR / "vectors_text.f16"
+VECTORS_META_PATH = DATA_DIR / "vectors_text.meta.json"
+MUTOOL_BIN = "/opt/homebrew/bin/mutool" if Path("/opt/homebrew/bin/mutool").exists() else "mutool"
+
+MAX_IMAGE_CACHE = 24
+
+
+class PageImageCache:
+    def __init__(self, max_items: int = MAX_IMAGE_CACHE) -> None:
+        self._max_items = max_items
+        self._cache: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, key: tuple[str, int, int]) -> bytes | None:
+        with self._lock:
+            val = self._cache.get(key)
+            if val is not None:
+                self._cache.move_to_end(key)
+            return val
+
+    def put(self, key: tuple[str, int, int], data: bytes) -> None:
+        with self._lock:
+            self._cache[key] = data
+            self._cache.move_to_end(key)
+            while len(self._cache) > self._max_items:
+                self._cache.popitem(last=False)
+
+
+class UserDataStore:
+    """Persistent SQLite store for PDF annotations, bookmarks, and page study notes."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._init_schema()
+
+    def _conn(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path))
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            conn = self._conn()
+            conn.executescript(
+                """
+                PRAGMA journal_mode = WAL;
+
+                CREATE TABLE IF NOT EXISTS annotations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file_name TEXT NOT NULL,
+                    file_page INTEGER NOT NULL,
+                    book_page INTEGER NOT NULL,
+                    tool TEXT NOT NULL,
+                    color TEXT NOT NULL,
+                    stroke_width REAL NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_ann_page ON annotations(file_name, file_page);
+
+                CREATE TABLE IF NOT EXISTS bookmarks (
+                    file_name TEXT NOT NULL,
+                    file_page INTEGER NOT NULL,
+                    book_page INTEGER NOT NULL,
+                    section_title TEXT NOT NULL,
+                    tag TEXT NOT NULL DEFAULT '重点',
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (file_name, file_page)
+                );
+
+                CREATE TABLE IF NOT EXISTS page_notes (
+                    file_name TEXT NOT NULL,
+                    file_page INTEGER NOT NULL,
+                    book_page INTEGER NOT NULL,
+                    section_title TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (file_name, file_page)
+                );
+                """
+            )
+            conn.commit()
+            conn.close()
+
+    def get_page_state(self, file_name: str, file_page: int) -> dict:
+        conn = self._conn()
+        anns = conn.execute(
+            """
+            SELECT id, file_name, file_page, book_page, tool, color, stroke_width, payload_json, created_at
+            FROM annotations
+            WHERE file_name = ? AND file_page = ?
+            ORDER BY id ASC
+            """,
+            (file_name, file_page),
+        ).fetchall()
+        bm = conn.execute(
+            "SELECT tag, created_at FROM bookmarks WHERE file_name = ? AND file_page = ?",
+            (file_name, file_page),
+        ).fetchone()
+        note = conn.execute(
+            "SELECT content, updated_at FROM page_notes WHERE file_name = ? AND file_page = ?",
+            (file_name, file_page),
+        ).fetchone()
+        conn.close()
+
+        parsed_anns = []
+        for a in anns:
+            parsed_anns.append(
+                {
+                    "id": int(a["id"]),
+                    "file_name": a["file_name"],
+                    "file_page": int(a["file_page"]),
+                    "book_page": int(a["book_page"]),
+                    "tool": a["tool"],
+                    "color": a["color"],
+                    "stroke_width": float(a["stroke_width"]),
+                    "payload": json.loads(a["payload_json"]),
+                    "created_at": a["created_at"],
+                }
+            )
+        return {
+            "annotations": parsed_anns,
+            "bookmarked": bm is not None,
+            "bookmark_tag": bm["tag"] if bm else None,
+            "note": note["content"] if note else "",
+        }
+
+    def add_annotation(self, data: dict) -> dict:
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock:
+            conn = self._conn()
+            cur = conn.execute(
+                """
+                INSERT INTO annotations (file_name, file_page, book_page, tool, color, stroke_width, payload_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    data["file_name"],
+                    int(data["file_page"]),
+                    int(data.get("book_page", 0)),
+                    data["tool"],
+                    data.get("color", "#DC2626"),
+                    float(data.get("stroke_width", 2.5)),
+                    json.dumps(data.get("payload", {}), ensure_ascii=False),
+                    now,
+                ),
+            )
+            ann_id = int(cur.lastrowid)
+            conn.commit()
+            conn.close()
+        return {
+            "id": ann_id,
+            "file_name": data["file_name"],
+            "file_page": int(data["file_page"]),
+            "book_page": int(data.get("book_page", 0)),
+            "tool": data["tool"],
+            "color": data.get("color", "#DC2626"),
+            "stroke_width": float(data.get("stroke_width", 2.5)),
+            "payload": data.get("payload", {}),
+            "created_at": now,
+        }
+
+    def delete_annotation(self, ann_id: int) -> None:
+        with self._lock:
+            conn = self._conn()
+            conn.execute("DELETE FROM annotations WHERE id = ?", (ann_id,))
+            conn.commit()
+            conn.close()
+
+    def clear_page_annotations(self, file_name: str, file_page: int) -> None:
+        with self._lock:
+            conn = self._conn()
+            conn.execute(
+                "DELETE FROM annotations WHERE file_name = ? AND file_page = ?",
+                (file_name, file_page),
+            )
+            conn.commit()
+            conn.close()
+
+    def toggle_bookmark(
+        self, file_name: str, file_page: int, book_page: int, section_title: str, tag: str = "重点"
+    ) -> bool:
+        with self._lock:
+            conn = self._conn()
+            exists = conn.execute(
+                "SELECT 1 FROM bookmarks WHERE file_name = ? AND file_page = ?",
+                (file_name, file_page),
+            ).fetchone()
+            if exists:
+                conn.execute(
+                    "DELETE FROM bookmarks WHERE file_name = ? AND file_page = ?",
+                    (file_name, file_page),
+                )
+                bookmarked = False
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO bookmarks (file_name, file_page, book_page, section_title, tag, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (file_name, file_page, book_page, section_title, tag, time.strftime("%Y-%m-%d %H:%M:%S")),
+                )
+                bookmarked = True
+            conn.commit()
+            conn.close()
+        return bookmarked
+
+    def save_note(
+        self, file_name: str, file_page: int, book_page: int, section_title: str, content: str
+    ) -> None:
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock:
+            conn = self._conn()
+            if not content.strip():
+                conn.execute(
+                    "DELETE FROM page_notes WHERE file_name = ? AND file_page = ?",
+                    (file_name, file_page),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO page_notes (file_name, file_page, book_page, section_title, content, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(file_name, file_page) DO UPDATE SET
+                        content = excluded.content,
+                        section_title = excluded.section_title,
+                        updated_at = excluded.updated_at
+                    """,
+                    (file_name, file_page, book_page, section_title, content, now),
+                )
+            conn.commit()
+            conn.close()
+
+    def list_bookmarks(self) -> list[dict]:
+        conn = self._conn()
+        rows = conn.execute(
+            """
+            SELECT file_name, file_page, book_page, section_title, tag, created_at
+            FROM bookmarks
+            ORDER BY created_at DESC
+            """
+        ).fetchall()
+        conn.close()
+        return [dict(r) for r in rows]
+
+    def list_annotated_pages(self) -> list[dict]:
+        conn = self._conn()
+        rows = conn.execute(
+            """
+            SELECT file_name, file_page, MAX(book_page) AS book_page, COUNT(*) AS ann_count, MAX(created_at) AS last_at
+            FROM annotations
+            GROUP BY file_name, file_page
+            ORDER BY last_at DESC
+            """
+        ).fetchall()
+        note_rows = conn.execute(
+            "SELECT file_name, file_page, book_page, section_title, content, updated_at FROM page_notes"
+        ).fetchall()
+        conn.close()
+
+        merged: dict[tuple[str, int], dict] = {}
+        for r in rows:
+            key = (r["file_name"], int(r["file_page"]))
+            merged[key] = {
+                "file_name": r["file_name"],
+                "file_page": int(r["file_page"]),
+                "book_page": int(r["book_page"]),
+                "section_title": "",
+                "ann_count": int(r["ann_count"]),
+                "note_preview": "",
+                "updated_at": r["last_at"],
+            }
+        for n in note_rows:
+            key = (n["file_name"], int(n["file_page"]))
+            entry = merged.get(key)
+            if entry is None:
+                merged[key] = {
+                    "file_name": n["file_name"],
+                    "file_page": int(n["file_page"]),
+                    "book_page": int(n["book_page"]),
+                    "section_title": n["section_title"],
+                    "ann_count": 0,
+                    "note_preview": n["content"][:80],
+                    "updated_at": n["updated_at"],
+                }
+            else:
+                entry["section_title"] = n["section_title"]
+                entry["note_preview"] = n["content"][:80]
+                if n["updated_at"] > entry["updated_at"]:
+                    entry["updated_at"] = n["updated_at"]
+
+        return sorted(merged.values(), key=lambda x: x["updated_at"], reverse=True)
+
+
+class OptionalVectorEngine:
+    """Lazy-loaded offline vector search using data/vectors_text.f16 (float16)."""
+
+    def __init__(self) -> None:
+        self.available = False
+        self._lock = threading.Lock()
+        self._vectors = None
+        self._meta = None
+        self._model = None
+        self._last_used = 0.0
+        self._idle_unload_secs = 300.0
+        self.refresh_availability()
+
+    def refresh_availability(self) -> None:
+        if VECTORS_PATH.exists() and VECTORS_META_PATH.exists():
+            try:
+                self._meta = json.loads(VECTORS_META_PATH.read_text(encoding="utf-8"))
+                self.available = True
+                return
+            except Exception:
+                pass
+        self.available = False
+
+    def status(self) -> dict:
+        if not self.available:
+            self.refresh_availability()
+        return {
+            "semantic_ready": self.available,
+            "model_loaded": self._model is not None,
+            "meta": self._meta or {},
+        }
+
+    def _ensure_loaded(self) -> bool:
+        if not self.available:
+            self.refresh_availability()
+        if not self.available:
+            return False
+        with self._lock:
+            self._last_used = time.time()
+            if self._vectors is None:
+                import numpy as np
+
+                dims = int(self._meta["dims"])
+                rows = int(self._meta["rows"])
+                raw = np.fromfile(str(VECTORS_PATH), dtype=np.float16)
+                self._vectors = raw.reshape(rows, dims).astype(np.float32)
+            if self._model is None:
+                from sentence_transformers import SentenceTransformer
+
+                model_name = self._meta.get("model", "google/embeddinggemma-2")
+                self._model = SentenceTransformer(model_name, trust_remote_code=True)
+            return True
+
+    def search(self, query: str, top_k: int = 50) -> list[tuple[int, float]]:
+        if not self.available:
+            return []
+        try:
+            self._ensure_loaded()
+            import numpy as np
+
+            dims = int(self._meta["dims"])
+            q_vec = self._model.encode([query], normalize_embeddings=True)[0]
+            q_vec = np.asarray(q_vec[:dims], dtype=np.float32)
+            norm = float(np.linalg.norm(q_vec))
+            if norm > 0:
+                q_vec /= norm
+            scores = self._vectors @ q_vec
+            k = min(top_k, len(scores))
+            idx = np.argpartition(-scores, k - 1)[:k]
+            idx = idx[np.argsort(-scores[idx])]
+            return [(int(i), float(scores[i])) for i in idx]
+        except Exception:
+            return []
+
+
+class SearchEngine:
+    def __init__(self, db_path: Path) -> None:
+        if not db_path.exists():
+            raise FileNotFoundError(f"Database not found: {db_path}")
+        self.db_path = db_path
+        self.image_cache = PageImageCache()
+        self.vector_engine = OptionalVectorEngine()
+        self.user_store = UserDataStore(USER_DB_PATH)
+        conn = self._conn()
+        row = conn.execute("SELECT value FROM meta WHERE key = 'pdf_dir'").fetchone()
+        self.pdf_dir = Path(row[0]) if row else ROOT_DIR.parent
+        conn.close()
+
+    def _conn(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def stats(self) -> dict:
+        conn = self._conn()
+        meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+        conn.close()
+        return {
+            "total_pages": int(meta.get("total_pages", 0)),
+            "non_empty_pages": int(meta.get("non_empty_pages", 0)),
+            "total_chars": int(meta.get("total_chars", 0)),
+            "total_sections": int(meta.get("total_sections", 0)),
+            "built_at": meta.get("built_at", ""),
+            "pdf_dir": str(self.pdf_dir),
+            **self.vector_engine.status(),
+        }
+
+    def list_sections(self, q: str = "", limit: int = 600) -> list[dict]:
+        conn = self._conn()
+        q = q.strip()
+        if q:
+            rows = conn.execute(
+                """
+                SELECT id, section_title, file_name, file_page, book_page
+                FROM sections
+                WHERE section_title LIKE ?
+                ORDER BY book_page ASC
+                LIMIT ?
+                """,
+                (f"%{q}%", limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT id, section_title, file_name, file_page, book_page
+                FROM sections
+                ORDER BY book_page ASC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        conn.close()
+        return [dict(r) for r in rows]
+
+    def enrich_annotated_pages(self) -> list[dict]:
+        items = self.user_store.list_annotated_pages()
+        if not items:
+            return []
+        conn = self._conn()
+        for it in items:
+            if not it.get("section_title"):
+                row = conn.execute(
+                    "SELECT section_title, book_page FROM pages WHERE file_name = ? AND file_page = ?",
+                    (it["file_name"], it["file_page"]),
+                ).fetchone()
+                if row:
+                    it["section_title"] = row["section_title"]
+                    it["book_page"] = int(row["book_page"])
+        conn.close()
+        return items
+
+    @staticmethod
+    def _make_snippet(text: str, terms: list[str], max_len: int = 120) -> str:
+        clean = re.sub(r"\s+", " ", text).strip()
+        if not clean:
+            return ""
+        pos = -1
+        for t in terms:
+            idx = clean.lower().find(t.lower())
+            if idx != -1:
+                pos = idx
+                break
+        if pos == -1:
+            return clean[:max_len] + ("..." if len(clean) > max_len else "")
+        start = max(0, pos - 24)
+        end = min(len(clean), start + max_len)
+        prefix = "..." if start > 0 else ""
+        suffix = "..." if end < len(clean) else ""
+        return f"{prefix}{clean[start:end]}{suffix}"
+
+    def _fts_search(self, conn: sqlite3.Connection, terms: list[str], limit: int) -> list[tuple[int, float]]:
+        long_terms = [t for t in terms if len(t) >= 3]
+        short_terms = [t for t in terms if len(t) < 3]
+
+        if long_terms:
+            fts_query = " AND ".join('"' + t.replace('"', '""') + '"' for t in long_terms)
+            where_extra = ""
+            params: list = [fts_query]
+            for st in short_terms:
+                where_extra += " AND (p.section_title LIKE ? OR p.raw_text LIKE ?)"
+                like_val = f"%{st}%"
+                params.extend([like_val, like_val])
+            params.append(limit)
+            sql = f"""
+                SELECT p.id, bm25(pages_fts, 4.0, 1.0) AS rank_score
+                FROM pages_fts
+                JOIN pages p ON p.id = pages_fts.rowid
+                WHERE pages_fts MATCH ?
+                {where_extra}
+                ORDER BY rank_score ASC
+                LIMIT ?
+            """
+            rows = conn.execute(sql, params).fetchall()
+            return [(int(r["id"]), float(-r["rank_score"])) for r in rows]
+
+        clauses = []
+        score_exprs = []
+        select_params = []
+        where_params = []
+        for t in terms:
+            like_val = f"%{t}%"
+            clauses.append("(section_title LIKE ? OR raw_text LIKE ?)")
+            where_params.extend([like_val, like_val])
+            score_exprs.append("(CASE WHEN section_title LIKE ? THEN 5 ELSE 0 END)")
+            select_params.append(like_val)
+        sql = f"""
+            SELECT id, ({' + '.join(score_exprs)}) AS title_boost
+            FROM pages
+            WHERE {' AND '.join(clauses)}
+            ORDER BY title_boost DESC, book_page ASC
+            LIMIT ?
+        """
+        rows = conn.execute(sql, select_params + where_params + [limit]).fetchall()
+        return [(int(r["id"]), float(r["title_boost"] + 1)) for r in rows]
+
+    def search(self, query: str, mode: str = "hybrid", limit: int = 60) -> dict:
+        t0 = time.perf_counter()
+        q = query.strip()
+        if not q:
+            return {"query": "", "mode": mode, "elapsed_ms": 0, "total": 0, "results": []}
+
+        terms = [t for t in re.split(r"\s+", q) if t]
+        conn = self._conn()
+        fts_hits = self._fts_search(conn, terms, limit=max(limit * 2, 60))
+
+        use_semantic = mode == "hybrid" and self.vector_engine.available
+        if use_semantic:
+            vec_hits = self.vector_engine.search(q, top_k=max(limit * 2, 60))
+            rrf: dict[int, float] = {}
+            k_const = 60.0
+            for rank, (pid, _) in enumerate(fts_hits, start=1):
+                rrf[pid] = rrf.get(pid, 0.0) + 1.2 / (k_const + rank)
+            for rank, (pid, _) in enumerate(vec_hits, start=1):
+                rrf[pid] = rrf.get(pid, 0.0) + 1.0 / (k_const + rank)
+            ranked_ids = [pid for pid, _ in sorted(rrf.items(), key=lambda x: -x[1])[:limit]]
+            score_map = rrf
+            actual_mode = "hybrid"
+        else:
+            ranked_ids = [pid for pid, _ in fts_hits[:limit]]
+            score_map = dict(fts_hits)
+            actual_mode = "fts"
+
+        results = []
+        if ranked_ids:
+            placeholders = ",".join("?" for _ in ranked_ids)
+            rows = conn.execute(
+                f"""
+                SELECT id, file_name, file_page, book_page, section_title, raw_text
+                FROM pages
+                WHERE id IN ({placeholders})
+                """,
+                ranked_ids,
+            ).fetchall()
+            row_map = {int(r["id"]): r for r in rows}
+            for pid in ranked_ids:
+                r = row_map.get(pid)
+                if not r:
+                    continue
+                results.append(
+                    {
+                        "id": pid,
+                        "file_name": r["file_name"],
+                        "file_page": int(r["file_page"]),
+                        "book_page": int(r["book_page"]),
+                        "section_title": r["section_title"],
+                        "snippet": self._make_snippet(r["raw_text"], terms),
+                        "score": round(float(score_map.get(pid, 0.0)), 4),
+                    }
+                )
+        conn.close()
+        elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+        return {
+            "query": q,
+            "mode": actual_mode,
+            "elapsed_ms": elapsed_ms,
+            "total": len(results),
+            "results": results,
+        }
+
+    def page_info(self, file_name: str, file_page: int) -> dict | None:
+        conn = self._conn()
+        row = conn.execute(
+            """
+            SELECT id, file_name, file_page, book_page, section_title, raw_text
+            FROM pages
+            WHERE file_name = ? AND file_page = ?
+            """,
+            (file_name, file_page),
+        ).fetchone()
+        if not row:
+            conn.close()
+            return None
+        pid = int(row["id"])
+        prev_row = conn.execute(
+            "SELECT file_name, file_page, book_page FROM pages WHERE id = ?", (pid - 1,)
+        ).fetchone()
+        next_row = conn.execute(
+            "SELECT file_name, file_page, book_page FROM pages WHERE id = ?", (pid + 1,)
+        ).fetchone()
+        conn.close()
+        user_state = self.user_store.get_page_state(file_name, file_page)
+        return {
+            "id": pid,
+            "file_name": row["file_name"],
+            "file_page": int(row["file_page"]),
+            "book_page": int(row["book_page"]),
+            "section_title": row["section_title"],
+            "raw_text": row["raw_text"],
+            "prev": dict(prev_row) if prev_row else None,
+            "next": dict(next_row) if next_row else None,
+            **user_state,
+        }
+
+    def render_page_png(self, file_name: str, file_page: int, width: int = 1800) -> bytes:
+        safe_name = Path(file_name).name
+        pdf_path = self.pdf_dir / safe_name
+        if not pdf_path.exists() or pdf_path.suffix.lower() != ".pdf":
+            raise FileNotFoundError(f"PDF not found: {safe_name}")
+
+        width = max(800, min(2400, int(width)))
+        cache_key = (safe_name, int(file_page), width)
+        cached = self.image_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        proc = subprocess.run(
+            [
+                MUTOOL_BIN,
+                "draw",
+                "-w",
+                str(width),
+                "-F",
+                "png",
+                "-o",
+                "-",
+                str(pdf_path),
+                str(int(file_page)),
+            ],
+            capture_output=True,
+            check=True,
+            timeout=15,
+        )
+        png_bytes = proc.stdout
+        if not png_bytes:
+            raise RuntimeError("MuPDF returned empty PNG output")
+        self.image_cache.put(cache_key, png_bytes)
+        return png_bytes
+
+
+def make_handler(engine: SearchEngine):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            pass
+
+        def _read_json_body(self) -> dict:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            return json.loads(raw.decode("utf-8"))
+
+        def _send_json(self, payload: dict | list, status: int = HTTPStatus.OK) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
+            try:
+                if parsed.path == "/api/stats":
+                    self._send_json(engine.stats())
+                elif parsed.path == "/api/search":
+                    q = qs.get("q", [""])[0]
+                    mode = qs.get("mode", ["hybrid"])[0]
+                    limit = min(100, max(1, int(qs.get("limit", ["60"])[0])))
+                    self._send_json(engine.search(q, mode=mode, limit=limit))
+                elif parsed.path == "/api/sections":
+                    q = qs.get("q", [""])[0]
+                    limit = min(600, max(1, int(qs.get("limit", ["600"])[0])))
+                    self._send_json({"sections": engine.list_sections(q, limit=limit)})
+                elif parsed.path == "/api/bookmarks":
+                    self._send_json({"bookmarks": engine.user_store.list_bookmarks()})
+                elif parsed.path == "/api/annotated":
+                    self._send_json({"pages": engine.enrich_annotated_pages()})
+                elif parsed.path == "/api/page_info":
+                    fname = qs.get("file", [""])[0]
+                    fpage = int(qs.get("page", ["1"])[0])
+                    info = engine.page_info(fname, fpage)
+                    if not info:
+                        self._send_json({"error": "Page not found"}, status=HTTPStatus.NOT_FOUND)
+                    else:
+                        self._send_json(info)
+                elif parsed.path == "/api/page":
+                    fname = qs.get("file", [""])[0]
+                    fpage = int(qs.get("page", ["1"])[0])
+                    width = int(qs.get("width", ["1800"])[0])
+                    png = engine.render_page_png(fname, fpage, width=width)
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(png)))
+                    self.send_header("Cache-Control", "public, max-age=3600")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+                    self.wfile.write(png)
+                else:
+                    self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            try:
+                body = self._read_json_body()
+                if parsed.path == "/api/annotations":
+                    created = engine.user_store.add_annotation(body)
+                    self._send_json(created, status=HTTPStatus.CREATED)
+                elif parsed.path == "/api/annotations/delete":
+                    engine.user_store.delete_annotation(int(body["id"]))
+                    self._send_json({"ok": True})
+                elif parsed.path == "/api/annotations/clear":
+                    engine.user_store.clear_page_annotations(body["file_name"], int(body["file_page"]))
+                    self._send_json({"ok": True})
+                elif parsed.path == "/api/bookmark":
+                    bookmarked = engine.user_store.toggle_bookmark(
+                        body["file_name"],
+                        int(body["file_page"]),
+                        int(body.get("book_page", 0)),
+                        body.get("section_title", ""),
+                        body.get("tag", "重点"),
+                    )
+                    self._send_json({"bookmarked": bookmarked})
+                elif parsed.path == "/api/note":
+                    engine.user_store.save_note(
+                        body["file_name"],
+                        int(body["file_page"]),
+                        int(body.get("book_page", 0)),
+                        body.get("section_title", ""),
+                        body.get("content", ""),
+                    )
+                    self._send_json({"ok": True})
+                else:
+                    self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+    return Handler
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="BPA Chart Encyclopedia local search & annotation server")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+
+    engine = SearchEngine(DB_PATH)
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(engine))
+    print(f"BPA Server listening on http://{args.host}:{args.port} (MuPDF: {MUTOOL_BIN})")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
