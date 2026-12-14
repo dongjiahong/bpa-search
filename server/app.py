@@ -28,6 +28,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT_DIR / "data"
 DB_PATH = DATA_DIR / "bpa.db"
 USER_DB_PATH = DATA_DIR / "user_notes.db"
+TOPICS_PATH = DATA_DIR / "topics.json"
 VECTORS_PATH = DATA_DIR / "vectors_text.f16"
 VECTORS_META_PATH = DATA_DIR / "vectors_text.meta.json"
 MUTOOL_BIN = "/opt/homebrew/bin/mutool" if Path("/opt/homebrew/bin/mutool").exists() else "mutool"
@@ -108,6 +109,11 @@ class UserDataStore:
                     content TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (file_name, file_page)
+                );
+
+                CREATE TABLE IF NOT EXISTS user_prefs (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
                 );
                 """
             )
@@ -323,6 +329,24 @@ class UserDataStore:
 
         return sorted(merged.values(), key=lambda x: x["updated_at"], reverse=True)
 
+    def get_prefs(self) -> dict[str, str]:
+        conn = self._conn()
+        rows = conn.execute("SELECT key, value FROM user_prefs").fetchall()
+        conn.close()
+        return {r["key"]: r["value"] for r in rows}
+
+    def set_pref(self, key: str, value: str) -> dict[str, str]:
+        with self._lock:
+            conn = self._conn()
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+            conn.commit()
+            rows = conn.execute("SELECT key, value FROM user_prefs").fetchall()
+            conn.close()
+        return {r["key"]: r["value"] for r in rows}
+
 
 class OptionalVectorEngine:
     """Lazy-loaded offline vector search using data/vectors_text.f16 (float16)."""
@@ -472,6 +496,69 @@ class SearchEngine:
             ).fetchall()
         conn.close()
         return [dict(r) for r in rows]
+
+    def get_topics(self) -> dict:
+        if not TOPICS_PATH.exists():
+            return {
+                "source": "",
+                "total_categories": 0,
+                "total_pairs": 0,
+                "total_items": 0,
+                "matched_items": 0,
+                "bookmarked_items": 0,
+                "annotated_items": 0,
+                "categories": [],
+            }
+        data = json.loads(TOPICS_PATH.read_text(encoding="utf-8"))
+        bookmarks = self.user_store.list_bookmarks()
+        annotated = self.enrich_annotated_pages()
+        bm_sections = {b["section_title"] for b in bookmarks if b.get("section_title")}
+        bm_pages = {(b["file_name"], int(b["file_page"])) for b in bookmarks}
+        ann_sections = {a["section_title"] for a in annotated if a.get("section_title")}
+        ann_pages = {(a["file_name"], int(a["file_page"])) for a in annotated}
+
+        def enrich_item(item: dict | None) -> dict | None:
+            if not item:
+                return None
+            sec = item.get("section_title") or ""
+            key = (item.get("file_name"), int(item["file_page"])) if item.get("file_name") and item.get("file_page") else None
+            return {
+                **item,
+                "bookmarked": (sec in bm_sections) or (key in bm_pages if key else False),
+                "annotated": (sec in ann_sections) or (key in ann_pages if key else False),
+            }
+
+        enriched_cats = []
+        total_bm = 0
+        total_ann = 0
+        for cat in data.get("categories", []):
+            cat_bm = 0
+            cat_ann = 0
+            new_pairs = []
+            for pair in cat.get("pairs", []):
+                left = enrich_item(pair.get("left"))
+                right = enrich_item(pair.get("right"))
+                for side in (left, right):
+                    if side:
+                        if side["bookmarked"]:
+                            cat_bm += 1
+                        if side["annotated"]:
+                            cat_ann += 1
+                new_pairs.append({"left": left, "right": right})
+            total_bm += cat_bm
+            total_ann += cat_ann
+            enriched_cats.append({
+                **cat,
+                "bookmarked_count": cat_bm,
+                "annotated_count": cat_ann,
+                "pairs": new_pairs,
+            })
+        return {
+            **data,
+            "bookmarked_items": total_bm,
+            "annotated_items": total_ann,
+            "categories": enriched_cats,
+        }
 
     def enrich_annotated_pages(self) -> list[dict]:
         items = self.user_store.list_annotated_pages()
@@ -758,6 +845,10 @@ def make_handler(engine: SearchEngine):
                     q = qs.get("q", [""])[0]
                     limit = min(600, max(1, int(qs.get("limit", ["600"])[0])))
                     self._send_json({"sections": engine.list_sections(q, limit=limit)})
+                elif parsed.path == "/api/topics":
+                    self._send_json(engine.get_topics())
+                elif parsed.path == "/api/prefs":
+                    self._send_json({"prefs": engine.user_store.get_prefs()})
                 elif parsed.path == "/api/bookmarks":
                     self._send_json({"bookmarks": engine.user_store.list_bookmarks()})
                 elif parsed.path == "/api/annotated":
@@ -818,6 +909,9 @@ def make_handler(engine: SearchEngine):
                         body.get("content", ""),
                     )
                     self._send_json({"ok": True})
+                elif parsed.path == "/api/prefs":
+                    prefs = engine.user_store.set_pref(str(body["key"]), str(body["value"]))
+                    self._send_json({"prefs": prefs})
                 elif parsed.path == "/api/shutdown":
                     self._send_json({"ok": True})
                     threading.Thread(target=self.server.shutdown, daemon=True).start()

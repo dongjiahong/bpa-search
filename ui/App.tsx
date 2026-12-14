@@ -10,6 +10,7 @@ import {
   Overlay,
   Path2D,
   Scroll,
+  setColorScheme,
   signal,
   Text,
   View,
@@ -24,6 +25,7 @@ const API_BASE = "http://localhost:8765";
 type ToolKind = "view" | "pen" | "highlighter" | "rect" | "arrow" | "line";
 type LeftTab = "search" | "sections" | "bookmarks" | "annotated";
 type InspectorTab = "note" | "annotations" | "text";
+type ThemePref = "light" | "dark" | "system";
 
 interface SearchResult {
   id: number;
@@ -105,6 +107,42 @@ interface StatsInfo {
   semantic_ready: boolean;
 }
 
+interface TopicEntry {
+  label: string;
+  file_name: string | null;
+  file_page: number | null;
+  book_page: number | null;
+  section_title: string | null;
+  bookmarked?: boolean;
+  annotated?: boolean;
+}
+
+interface TopicPair {
+  left: TopicEntry | null;
+  right: TopicEntry | null;
+}
+
+interface TopicCategory {
+  id: string;
+  name: string;
+  source_pages: number[];
+  pair_count: number;
+  bookmarked_count: number;
+  annotated_count: number;
+  pairs: TopicPair[];
+}
+
+interface TopicsPayload {
+  source: string;
+  total_categories: number;
+  total_pairs: number;
+  total_items: number;
+  matched_items: number;
+  bookmarked_items: number;
+  annotated_items: number;
+  categories: TopicCategory[];
+}
+
 // ============================================================================
 // Crisp Monochrome Vector Icon System (Lucide 24x24 paths via native Path2D)
 // ============================================================================
@@ -114,6 +152,10 @@ type IconName =
   | "inspector"
   | "search"
   | "bookmark"
+  | "bookOpen"
+  | "sun"
+  | "moon"
+  | "monitor"
   | "cursor"
   | "pen"
   | "highlighter"
@@ -143,6 +185,29 @@ const ICON_PATHS: Record<IconName, string[]> = {
   ],
   bookmark: [
     "M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z",
+  ],
+  bookOpen: [
+    "M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z",
+    "M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z",
+  ],
+  sun: [
+    "M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8z",
+    "M12 2v2",
+    "M12 20v2",
+    "M4.93 4.93l1.41 1.41",
+    "M17.66 17.66l1.41 1.41",
+    "M2 12h2",
+    "M20 12h2",
+    "M6.34 17.66l-1.41 1.41",
+    "M19.07 4.93l-1.41 1.41",
+  ],
+  moon: [
+    "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z",
+  ],
+  monitor: [
+    "M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z",
+    "M8 21h8",
+    "M12 17v4",
   ],
   cursor: [
     "M4 4l7.07 17 2.51-7.39L21 11.07z",
@@ -438,9 +503,87 @@ function MainWorkspace() {
     payload: AnnotationPayload;
   } | null>(null);
 
+  // Theme preference & Wide-Screen Topic Guide (⌘G)
+  const themePref = signal<ThemePref>("system");
+  const topicsOpen = signal(false);
+  const topicsData = signal<TopicsPayload | null>(null);
+  const selectedTopicId = signal<string>("topic-01");
+  const topicFilter = signal("");
+
   let paletteInputRef: InputRef | null = null;
+  let topicInputRef: InputRef | null = null;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
   let paletteTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function applyTheme(next: ThemePref, persist = true) {
+    themePref.set(next);
+    setColorScheme(next);
+    if (persist) {
+      fetch(`${API_BASE}/api/prefs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key: "theme", value: next }),
+      }).catch(() => {
+        // ignore
+      });
+    }
+  }
+
+  function cycleTheme() {
+    const cur = themePref();
+    const next: ThemePref = cur === "system" ? "light" : cur === "light" ? "dark" : "system";
+    applyTheme(next, true);
+  }
+
+  function themeIconName(): IconName {
+    const t = themePref();
+    if (t === "light") return "sun";
+    if (t === "dark") return "moon";
+    return "monitor";
+  }
+
+  function themeTooltipText(): string {
+    const t = themePref();
+    if (t === "light") return "外观：浅色模式（点击切换深色）";
+    if (t === "dark") return "外观：深色模式（点击跟随系统）";
+    return "外观：跟随系统（点击切换浅色）";
+  }
+
+  async function loadTopics() {
+    try {
+      const res = await fetch(`${API_BASE}/api/topics`);
+      if (res.ok) {
+        const data = (await res.json()) as TopicsPayload;
+        topicsData.set(data);
+        if (data.categories.length > 0) {
+          const cur = selectedTopicId();
+          if (!data.categories.some((c) => c.id === cur)) {
+            selectedTopicId.set(data.categories[0].id);
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  function openTopics() {
+    const opening = !topicsOpen();
+    topicsOpen.set(opening);
+    if (opening) {
+      paletteOpen.set(false);
+      loadTopics();
+      setTimeout(() => {
+        topicInputRef?.focus();
+      }, 20);
+    }
+  }
+
+  function selectTopicEntry(entry: TopicEntry) {
+    if (!entry.file_name || !entry.file_page) return;
+    topicsOpen.set(false);
+    openPage(entry.file_name, entry.file_page);
+  }
 
   async function refreshUserLists() {
     try {
@@ -463,10 +606,26 @@ function MainWorkspace() {
 
   async function loadInitial() {
     try {
-      const [sRes, secRes] = await Promise.all([
+      const [sRes, secRes, prefRes, topicRes] = await Promise.all([
         fetch(`${API_BASE}/api/stats`),
         fetch(`${API_BASE}/api/sections?limit=600`),
+        fetch(`${API_BASE}/api/prefs`),
+        fetch(`${API_BASE}/api/topics`),
       ]);
+      if (prefRes.ok) {
+        const pData = (await prefRes.json()) as { prefs?: Record<string, string> };
+        const savedTheme = pData.prefs?.theme;
+        if (savedTheme === "light" || savedTheme === "dark" || savedTheme === "system") {
+          applyTheme(savedTheme, false);
+        }
+      }
+      if (topicRes.ok) {
+        const tData = (await topicRes.json()) as TopicsPayload;
+        topicsData.set(tData);
+        if (tData.categories.length > 0) {
+          selectedTopicId.set(tData.categories[0].id);
+        }
+      }
       if (sRes.ok) {
         const sData = (await sRes.json()) as StatsInfo;
         stats.set(sData);
@@ -785,6 +944,7 @@ function MainWorkspace() {
     const sidebarVisible = showSidebar();
     const inspectorVisible = showInspector();
     const isBookmarked = bookmarked();
+    const currentTheme = themePref();
     const hasPrev = Boolean(pageInfo()?.prev);
     const hasNext = Boolean(pageInfo()?.next);
 
@@ -826,6 +986,12 @@ function MainWorkspace() {
             shortcut: "mod+k",
             when: "always",
             onSelect: () => openPalette(),
+          },
+          {
+            label: "专题导览…",
+            shortcut: "mod+g",
+            when: "always",
+            onSelect: () => openTopics(),
           },
           { type: "separator" },
           {
@@ -873,6 +1039,24 @@ function MainWorkspace() {
             onSelect: () => showInspector.update((v) => !v),
           },
           { type: "separator" },
+          {
+            label: "外观",
+            submenu: [
+              {
+                label: currentTheme === "light" ? "✓ 浅色模式" : "浅色模式",
+                onSelect: () => applyTheme("light"),
+              },
+              {
+                label: currentTheme === "dark" ? "✓ 深色模式" : "深色模式",
+                onSelect: () => applyTheme("dark"),
+              },
+              {
+                label: currentTheme === "system" ? "✓ 跟随系统" : "跟随系统",
+                onSelect: () => applyTheme("system"),
+              },
+            ],
+          },
+          { type: "separator" },
           { role: "toggleFullScreen", label: "进入全屏" },
         ],
       },
@@ -892,12 +1076,15 @@ function MainWorkspace() {
   keymap.bind(
     {
       "mod+k": () => openPalette(),
+      "mod+g": () => openTopics(),
       "mod+b": () => toggleBookmark(),
       "mod+s": () => saveNote(),
       "mod+\\": () => showSidebar.update((v) => !v),
       "mod+i": () => showInspector.update((v) => !v),
       escape: () => {
-        if (paletteOpen()) {
+        if (topicsOpen()) {
+          topicsOpen.set(false);
+        } else if (paletteOpen()) {
           paletteOpen.set(false);
         } else {
           activeTool.set("view");
@@ -943,40 +1130,40 @@ function MainWorkspace() {
   keymap.bind(
     {
       left: () => {
-        if (!paletteOpen()) goPrevPage();
+        if (!paletteOpen() && !topicsOpen()) goPrevPage();
       },
       right: () => {
-        if (!paletteOpen()) goNextPage();
+        if (!paletteOpen() && !topicsOpen()) goNextPage();
       },
       up: () => {
-        if (!paletteOpen()) goPrevPage();
+        if (!paletteOpen() && !topicsOpen()) goPrevPage();
       },
       down: () => {
-        if (!paletteOpen()) goNextPage();
+        if (!paletteOpen() && !topicsOpen()) goNextPage();
       },
       pageup: () => {
-        if (!paletteOpen()) goPrevPage();
+        if (!paletteOpen() && !topicsOpen()) goPrevPage();
       },
       pagedown: () => {
-        if (!paletteOpen()) goNextPage();
+        if (!paletteOpen() && !topicsOpen()) goNextPage();
       },
       k: () => {
-        if (!paletteOpen()) goPrevPage();
+        if (!paletteOpen() && !topicsOpen()) goPrevPage();
       },
       j: () => {
-        if (!paletteOpen()) goNextPage();
+        if (!paletteOpen() && !topicsOpen()) goNextPage();
       },
       "[": () => {
-        if (!paletteOpen()) goPrevPage();
+        if (!paletteOpen() && !topicsOpen()) goPrevPage();
       },
       "]": () => {
-        if (!paletteOpen()) goNextPage();
+        if (!paletteOpen() && !topicsOpen()) goNextPage();
       },
       "shift+space": () => {
-        if (!paletteOpen()) goPrevPage();
+        if (!paletteOpen() && !topicsOpen()) goPrevPage();
       },
       space: () => {
-        if (!paletteOpen()) goNextPage();
+        if (!paletteOpen() && !topicsOpen()) goNextPage();
       },
     },
     { when: "notEditing", repeat: true, overFocused: "pointer" }
@@ -1482,8 +1669,34 @@ function MainWorkspace() {
             }}
           </View>
 
-          {/* Right: Clean Icon-Only Actions (Quick Search, Bookmark, Inspector) */}
+          {/* Right: Clean Actions (Topics Guide, Quick Search, Theme, Bookmark, Inspector) */}
           <View class="flex-row items-center gap-1 shrink-0">
+            <View
+              role="button"
+              tooltip={<Text class="text-[11px]">专题导览 (⌘G)</Text>}
+              onPress={() => openTopics()}
+              class={
+                topicsOpen()
+                  ? "h-7 px-2 rounded-md flex-row items-center gap-1.5 bg-[#2563EB]/[0.12] dark:bg-[#2563EB]/[0.25] active:scale-[0.97]"
+                  : "h-7 px-2 rounded-md flex-row items-center gap-1.5 hover:bg-black/[0.05] dark:hover:bg-white/[0.08] active:scale-[0.97]"
+              }
+            >
+              <VectorIcon
+                name="bookOpen"
+                size={14}
+                color={topicsOpen() ? "#2563EB" : undefined}
+              />
+              <Text
+                class={
+                  topicsOpen()
+                    ? "text-[11px] font-medium text-[#2563EB] dark:text-[#93C5FD]"
+                    : "text-[11px] text-[#52525B] dark:text-[#A1A1AA]"
+                }
+              >
+                专题
+              </Text>
+            </View>
+
             <View
               role="button"
               tooltip={<Text class="text-[11px]">快速检索 (⌘K)</Text>}
@@ -1492,6 +1705,15 @@ function MainWorkspace() {
             >
               <VectorIcon name="search" size={14} />
               <Text class="text-[11px] text-[#71717A] dark:text-[#A1A1AA]">⌘K</Text>
+            </View>
+
+            <View
+              role="button"
+              tooltip={<Text class="text-[11px]">{themeTooltipText()}</Text>}
+              onPress={() => cycleTheme()}
+              class="w-7 h-7 rounded-md items-center justify-center hover:bg-black/[0.05] dark:hover:bg-white/[0.08] active:scale-[0.96]"
+            >
+              <VectorIcon name={themeIconName()} size={15} />
             </View>
 
             <View
@@ -2193,8 +2415,349 @@ function MainWorkspace() {
                   {() =>
                     paletteQuery().trim().length > 0 && !paletteLoading()
                       ? `${paletteResults().length} 条命中 · ${paletteSemanticUsed() ? "混合语义" : "纯字面"} · ${paletteElapsedMs()} ms`
-                      : "←→ / ↑↓ 翻页 · ⌘B 收藏 · ⌘I 检视"
+                      : "←→ / ↑↓ 翻页 · ⌘G 专题 · ⌘B 收藏 · ⌘I 检视"
                   }
+                </Text>
+              </View>
+            </View>
+          </Overlay>
+        ) : null
+      }
+
+      {/* ================= WIDE-SCREEN SIDE-BY-SIDE TOPIC GUIDE (⌘G) ================= */}
+      {() =>
+        topicsOpen() ? (
+          <Overlay
+            class="inset-0 items-center justify-center bg-black/25 dark:bg-black/55"
+            onPressOutside={() => topicsOpen.set(false)}
+            onCancel={() => topicsOpen.set(false)}
+          >
+            <View
+              class="w-[980px] max-w-[92%] h-[82%] max-h-[760px] rounded-2xl overflow-hidden flex-col bg-white dark:bg-[#141417] border border-black/[0.10] dark:border-white/[0.12]"
+              style={{
+                boxShadow: "0 24px 64px rgba(0,0,0,0.22), 0 2px 8px rgba(0,0,0,0.08)",
+              }}
+            >
+              {/* Colinear Header Bar (h-12) */}
+              <View class="h-12 px-4 shrink-0 flex-row items-center justify-between gap-3 border-b border-black/[0.08] dark:border-white/[0.08]">
+                <View class="flex-row items-center gap-2.5 min-w-0">
+                  <VectorIcon name="bookOpen" size={15} color="#2563EB" />
+                  <Text class="text-[13px] font-semibold tracking-tight text-[#09090B] dark:text-[#FAFAFA]">
+                    专题导览
+                  </Text>
+                  <Text
+                    class="text-[11px] text-[#71717A] dark:text-[#A1A1AA]"
+                    style={{ fontVariant: ["tabular-nums"] }}
+                  >
+                    {() => {
+                      const td = topicsData();
+                      return td
+                        ? `原书第 3–12 页 · ${td.total_categories} 类 · ${td.total_pairs} 组多空对照`
+                        : "加载专题目录…";
+                    }}
+                  </Text>
+                </View>
+
+                <View class="flex-row items-center gap-2 shrink-0">
+                  <View class="w-[220px] h-7 px-2.5 flex-row items-center gap-1.5 rounded-lg bg-[#F4F4F5] dark:bg-[#1E1E22] border border-black/[0.07] dark:border-white/[0.08]">
+                    <VectorIcon name="search" size={12} color="#71717A" />
+                    <Input
+                      ref={(r) => {
+                        topicInputRef = r;
+                      }}
+                      class="flex-1 min-w-0 h-7 text-[12px] text-[#09090B] dark:text-[#FAFAFA] bg-transparent"
+                      placeholder="筛选专题或形态…"
+                      value={topicFilter()}
+                      onChange={(e) => topicFilter.set(e.value)}
+                    />
+                    {() =>
+                      topicFilter().length > 0 ? (
+                        <View
+                          role="button"
+                          onPress={() => topicFilter.set("")}
+                          class="w-4 h-4 rounded-full items-center justify-center hover:bg-black/[0.08] dark:hover:bg-white/[0.12]"
+                        >
+                          <VectorIcon name="x" size={10} color="#71717A" />
+                        </View>
+                      ) : null
+                    }
+                  </View>
+
+                  <View class="px-1.5 py-0.5 rounded bg-black/[0.05] dark:bg-white/[0.08]">
+                    <Text class="text-[10px] text-[#71717A]">ESC</Text>
+                  </View>
+
+                  <View
+                    role="button"
+                    tooltip={<Text class="text-[11px]">关闭专题导览 (ESC)</Text>}
+                    onPress={() => topicsOpen.set(false)}
+                    class="w-7 h-7 rounded-md items-center justify-center hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+                  >
+                    <VectorIcon name="x" size={14} color="#71717A" />
+                  </View>
+                </View>
+              </View>
+
+              {/* Two-Pane Body: Left Category Rail + Right Paired Comparison Table */}
+              {() => {
+                const td = topicsData();
+                if (!td || td.categories.length === 0) {
+                  return (
+                    <View class="flex-1 items-center justify-center">
+                      <Text class="text-[12px] text-[#71717A]">正在加载专题分类数据…</Text>
+                    </View>
+                  );
+                }
+
+                const q = topicFilter().trim().toLowerCase();
+                const isFiltering = q.length > 0;
+
+                const renderEntryCell = (entry: TopicEntry | null) => {
+                  if (!entry) {
+                    return <View class="flex-1 min-w-0 px-4 py-2.5" />;
+                  }
+                  const clickable = Boolean(entry.file_name && entry.file_page);
+                  const isCurrent =
+                    clickable &&
+                    selectedFile() === entry.file_name &&
+                    selectedPage() === entry.file_page;
+                  return (
+                    <View
+                      role={clickable ? "button" : undefined}
+                      onPress={() => selectTopicEntry(entry)}
+                      class={
+                        isCurrent
+                          ? "flex-1 min-w-0 px-4 py-2.5 flex-row items-center justify-between gap-2.5 bg-[#2563EB]/[0.08] dark:bg-[#2563EB]/[0.18]"
+                          : clickable
+                            ? "flex-1 min-w-0 px-4 py-2.5 flex-row items-center justify-between gap-2.5 hover:bg-black/[0.03] dark:hover:bg-white/[0.04] active:bg-black/[0.05] dark:active:bg-white/[0.07]"
+                            : "flex-1 min-w-0 px-4 py-2.5 flex-row items-center justify-between gap-2.5 opacity-50"
+                      }
+                    >
+                      <Text
+                        class={
+                          isCurrent
+                            ? "flex-1 min-w-0 text-[12.5px] font-medium leading-snug text-[#1D4ED8] dark:text-[#93C5FD]"
+                            : "flex-1 min-w-0 text-[12.5px] leading-snug text-[#09090B] dark:text-[#FAFAFA]"
+                        }
+                        numberOfLines={2}
+                      >
+                        {entry.label}
+                      </Text>
+                      <View class="flex-row items-center gap-1.5 shrink-0">
+                        {entry.bookmarked ? (
+                          <VectorIcon name="bookmark" size={11} filled color="#2563EB" />
+                        ) : null}
+                        {entry.annotated ? (
+                          <VectorIcon name="pen" size={11} color="#71717A" />
+                        ) : null}
+                        {entry.book_page ? (
+                          <Text
+                            class={
+                              isCurrent
+                                ? "text-[11px] font-medium text-[#2563EB] dark:text-[#93C5FD]"
+                                : "text-[11px] text-[#71717A] dark:text-[#A1A1AA]"
+                            }
+                            style={{ fontVariant: ["tabular-nums"] }}
+                          >
+                            {`P.${entry.book_page}`}
+                          </Text>
+                        ) : null}
+                      </View>
+                    </View>
+                  );
+                };
+
+                const activeCat =
+                  td.categories.find((c) => c.id === selectedTopicId()) || td.categories[0];
+
+                const filteredGroups = isFiltering
+                  ? td.categories
+                      .map((cat) => {
+                        const catMatches = cat.name.toLowerCase().includes(q);
+                        const pairs = catMatches
+                          ? cat.pairs
+                          : cat.pairs.filter(
+                              (p) =>
+                                (p.left && p.left.label.toLowerCase().includes(q)) ||
+                                (p.right && p.right.label.toLowerCase().includes(q))
+                            );
+                        return { cat, pairs };
+                      })
+                      .filter((g) => g.pairs.length > 0)
+                  : [];
+
+                const pageRangeLabel = (pages: number[]) => {
+                  if (!pages || pages.length === 0) return "";
+                  if (pages.length === 1) return `原书 P.${pages[0]}`;
+                  return `原书 P.${pages[0]}–${pages[pages.length - 1]}`;
+                };
+
+                return (
+                  <View class="flex-1 min-h-0 flex-row overflow-hidden">
+                    {/* Left Category Rail */}
+                    <View class="w-[216px] shrink-0 flex-col border-r border-black/[0.08] dark:border-white/[0.08] bg-[#F8F8F9] dark:bg-[#111113]">
+                      <Scroll class="flex-1">
+                        <View class="p-2 gap-0.5">
+                          {td.categories.map((cat) => {
+                            const isSelected = !isFiltering && activeCat.id === cat.id;
+                            const hasStudy = cat.bookmarked_count > 0 || cat.annotated_count > 0;
+                            return (
+                              <View
+                                role="button"
+                                onPress={() => {
+                                  if (isFiltering) topicFilter.set("");
+                                  selectedTopicId.set(cat.id);
+                                }}
+                                class={
+                                  isSelected
+                                    ? "px-2.5 py-2 rounded-lg flex-row items-center justify-between gap-2 bg-[#2563EB]/[0.10] dark:bg-[#2563EB]/[0.20]"
+                                    : "px-2.5 py-2 rounded-lg flex-row items-center justify-between gap-2 hover:bg-black/[0.04] dark:hover:bg-white/[0.05]"
+                                }
+                              >
+                                <Text
+                                  class={
+                                    isSelected
+                                      ? "flex-1 min-w-0 text-[12px] font-medium text-[#1D4ED8] dark:text-[#93C5FD]"
+                                      : "flex-1 min-w-0 text-[12px] text-[#09090B] dark:text-[#FAFAFA]"
+                                  }
+                                  numberOfLines={1}
+                                >
+                                  {cat.name}
+                                </Text>
+                                <View class="flex-row items-center gap-1.5 shrink-0">
+                                  {hasStudy ? (
+                                    <View class="w-1.5 h-1.5 rounded-full bg-[#2563EB]" />
+                                  ) : null}
+                                  <Text
+                                    class="text-[11px] text-[#71717A] dark:text-[#A1A1AA]"
+                                    style={{ fontVariant: ["tabular-nums"] }}
+                                  >
+                                    {String(cat.pair_count)}
+                                  </Text>
+                                </View>
+                              </View>
+                            );
+                          })}
+                        </View>
+                      </Scroll>
+                    </View>
+
+                    {/* Right Paired Comparison Pane */}
+                    <View class="flex-1 min-w-0 flex-col overflow-hidden bg-white dark:bg-[#141417]">
+                      {isFiltering ? (
+                        filteredGroups.length === 0 ? (
+                          <View class="flex-1 items-center justify-center gap-1">
+                            <Text class="text-[13px] font-medium text-[#52525B] dark:text-[#A1A1AA]">
+                              未找到与 “{topicFilter().trim()}” 匹配的专题或形态
+                            </Text>
+                            <Text class="text-[11px] text-[#71717A]">
+                              可清空筛选或按 ⌘K 进行全书图注检索
+                            </Text>
+                          </View>
+                        ) : (
+                          <Scroll class="flex-1">
+                            <View class="pb-4">
+                              {filteredGroups.map((group) => (
+                                <View>
+                                  <View class="h-9 px-4 flex-row items-center justify-between border-b border-black/[0.06] dark:border-white/[0.06] bg-[#FAFAFA] dark:bg-[#111113]">
+                                    <Text class="text-[12px] font-semibold text-[#09090B] dark:text-[#FAFAFA]">
+                                      {group.cat.name}
+                                    </Text>
+                                    <Text
+                                      class="text-[11px] text-[#71717A] dark:text-[#A1A1AA]"
+                                      style={{ fontVariant: ["tabular-nums"] }}
+                                    >
+                                      {`${pageRangeLabel(group.cat.source_pages)} · ${group.pairs.length} 组`}
+                                    </Text>
+                                  </View>
+                                  {group.pairs.map((pair) => (
+                                    <View class="flex-row items-stretch border-b border-black/[0.05] dark:border-white/[0.05]">
+                                      {renderEntryCell(pair.left)}
+                                      <View class="w-[1px] bg-black/[0.06] dark:bg-white/[0.06]" />
+                                      {renderEntryCell(pair.right)}
+                                    </View>
+                                  ))}
+                                </View>
+                              ))}
+                            </View>
+                          </Scroll>
+                        )
+                      ) : (
+                        <View class="flex-1 min-h-0 flex-col">
+                          {/* Active Category Header */}
+                          <View class="h-11 px-4 shrink-0 flex-row items-center justify-between border-b border-black/[0.06] dark:border-white/[0.06]">
+                            <View class="flex-row items-center gap-2.5 min-w-0">
+                              <Text
+                                class="text-[14px] font-semibold tracking-tight text-[#09090B] dark:text-[#FAFAFA]"
+                                numberOfLines={1}
+                              >
+                                {activeCat.name}
+                              </Text>
+                              <View class="px-1.5 py-0.5 rounded bg-black/[0.04] dark:bg-white/[0.07]">
+                                <Text
+                                  class="text-[10px] text-[#71717A] dark:text-[#A1A1AA]"
+                                  style={{ fontVariant: ["tabular-nums"] }}
+                                >
+                                  {pageRangeLabel(activeCat.source_pages)}
+                                </Text>
+                              </View>
+                            </View>
+                            <Text
+                              class="text-[11px] text-[#71717A] dark:text-[#A1A1AA] shrink-0"
+                              style={{ fontVariant: ["tabular-nums"] }}
+                            >
+                              {`${activeCat.pair_count} 组对照${activeCat.bookmarked_count > 0 ? ` · ${activeCat.bookmarked_count} 收藏` : ""}${activeCat.annotated_count > 0 ? ` · ${activeCat.annotated_count} 标注` : ""}`}
+                            </Text>
+                          </View>
+
+                          {/* Paired Column Headers */}
+                          <View class="h-8 shrink-0 flex-row items-center border-b border-black/[0.06] dark:border-white/[0.06] bg-[#FAFAFA] dark:bg-[#111113]">
+                            <View class="flex-1 px-4">
+                              <Text class="text-[11px] font-medium text-[#71717A] dark:text-[#A1A1AA]">
+                                左列 · 多头 / 看涨形态
+                              </Text>
+                            </View>
+                            <View class="w-[1px] h-3.5 bg-black/[0.08] dark:bg-white/[0.08]" />
+                            <View class="flex-1 px-4">
+                              <Text class="text-[11px] font-medium text-[#71717A] dark:text-[#A1A1AA]">
+                                右列 · 空头 / 看跌形态
+                              </Text>
+                            </View>
+                          </View>
+
+                          {/* Paired Rows */}
+                          <Scroll class="flex-1">
+                            <View class="pb-3">
+                              {activeCat.pairs.map((pair) => (
+                                <View class="flex-row items-stretch border-b border-black/[0.05] dark:border-white/[0.05]">
+                                  {renderEntryCell(pair.left)}
+                                  <View class="w-[1px] bg-black/[0.06] dark:bg-white/[0.06]" />
+                                  {renderEntryCell(pair.right)}
+                                </View>
+                              ))}
+                            </View>
+                          </Scroll>
+                        </View>
+                      )}
+                    </View>
+                  </View>
+                );
+              }}
+
+              {/* Quiet Footer Status Strip */}
+              <View class="h-9 px-4 shrink-0 flex-row items-center justify-between border-t border-black/[0.06] dark:border-white/[0.06] bg-[#FAFAFA] dark:bg-[#111113]">
+                <Text
+                  class="text-[11px] text-[#71717A] dark:text-[#A1A1AA]"
+                  style={{ fontVariant: ["tabular-nums"] }}
+                >
+                  {() => {
+                    const td = topicsData();
+                    if (!td) return "";
+                    return `已收录 ${td.matched_items} 项形态 · 已收藏 ${td.bookmarked_items} · 已标注 ${td.annotated_items}`;
+                  }}
+                </Text>
+                <Text class="text-[11px] text-[#71717A] dark:text-[#A1A1AA]">
+                  点击任意形态直达图页 · ⌘G 打开/关闭 · ESC 关闭
                 </Text>
               </View>
             </View>
