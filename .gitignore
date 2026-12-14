@@ -1,6 +1,6 @@
 # NSH 与构建产物
 dist/
-ui/.nsh/
+.nsh/
 ui/target/
 *.app/
 *.dmg
