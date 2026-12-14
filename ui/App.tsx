@@ -1,11 +1,29 @@
-import { Canvas, effect, Image, keymap, List, mount, Scroll, signal, Text, View } from "nsh";
+import {
+  Canvas,
+  Clipboard,
+  colorScheme,
+  effect,
+  Image,
+  keymap,
+  List,
+  mount,
+  Overlay,
+  Path2D,
+  Scroll,
+  signal,
+  Text,
+  View,
+  windowSize,
+} from "nsh";
 import type { InputRef } from "nsh";
 import { Input } from "nsh/base";
+import { Menu, titleBar, Window } from "nsh/desktop";
 
 const API_BASE = "http://localhost:8765";
 
 type ToolKind = "view" | "pen" | "highlighter" | "rect" | "arrow" | "line";
 type LeftTab = "search" | "sections" | "bookmarks" | "annotated";
+type InspectorTab = "note" | "annotations" | "text";
 
 interface SearchResult {
   id: number;
@@ -15,6 +33,8 @@ interface SearchResult {
   section_title: string;
   snippet: string;
   score: number;
+  match_type?: "both" | "semantic" | "fts";
+  semantic_score?: number | null;
 }
 
 interface SectionItem {
@@ -85,19 +105,181 @@ interface StatsInfo {
   semantic_ready: boolean;
 }
 
-const TOOLS: { id: ToolKind; label: string }[] = [
-  { id: "view", label: "浏览" },
-  { id: "pen", label: "画笔" },
-  { id: "highlighter", label: "高亮" },
-  { id: "rect", label: "框选" },
-  { id: "arrow", label: "箭头" },
-  { id: "line", label: "趋势线" },
+// ============================================================================
+// Crisp Monochrome Vector Icon System (Lucide 24x24 paths via native Path2D)
+// ============================================================================
+
+type IconName =
+  | "sidebar"
+  | "inspector"
+  | "search"
+  | "bookmark"
+  | "cursor"
+  | "pen"
+  | "highlighter"
+  | "rect"
+  | "arrow"
+  | "line"
+  | "undo"
+  | "chevronLeft"
+  | "chevronRight"
+  | "copy"
+  | "check"
+  | "trash"
+  | "x";
+
+const ICON_PATHS: Record<IconName, string[]> = {
+  sidebar: [
+    "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z",
+    "M9 3v18",
+  ],
+  inspector: [
+    "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z",
+    "M15 3v18",
+  ],
+  search: [
+    "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z",
+    "M21 21l-4.35-4.35",
+  ],
+  bookmark: [
+    "M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z",
+  ],
+  cursor: [
+    "M4 4l7.07 17 2.51-7.39L21 11.07z",
+  ],
+  pen: [
+    "M17 3a2.85 2.85 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z",
+  ],
+  highlighter: [
+    "M9 11l-6 6v3h9l3-3",
+    "M22 12l-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4",
+  ],
+  rect: [
+    "M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z",
+  ],
+  arrow: [
+    "M5 19L19 5",
+    "M10 5h9v9",
+  ],
+  line: [
+    "M4 19L20 5",
+    "M4 19a1.5 1.5 0 1 0 0.01 0",
+    "M20 5a1.5 1.5 0 1 0 0.01 0",
+  ],
+  undo: [
+    "M3 7v6h6",
+    "M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13",
+  ],
+  chevronLeft: [
+    "M15 18l-6-6 6-6",
+  ],
+  chevronRight: [
+    "M9 18l6-6-6-6",
+  ],
+  copy: [
+    "M9 9h10a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2z",
+    "M5 15H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v1",
+  ],
+  check: [
+    "M20 6L9 17l-5-5",
+  ],
+  trash: [
+    "M3 6h18",
+    "M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2",
+    "M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6",
+  ],
+  x: [
+    "M18 6L6 18",
+    "M6 6l12 12",
+  ],
+};
+
+function VectorIcon(props: {
+  name: IconName;
+  size?: number;
+  color?: string;
+  filled?: boolean;
+  strokeWidth?: number;
+}) {
+  const sz = props.size ?? 15;
+  return (
+    <Canvas
+      style={{ width: sz, height: sz }}
+      draw={(cx, s) => {
+        const isDark = colorScheme() === "dark";
+        const stroke = props.color ?? (isDark ? "#E4E4E7" : "#3F3F46");
+        const scale = Math.min(s.width, s.height) / 24;
+        cx.save();
+        cx.scale(scale, scale);
+        cx.strokeStyle = stroke;
+        cx.fillStyle = stroke;
+        cx.lineWidth = (props.strokeWidth ?? 1.75) / scale * (sz / 24);
+        cx.lineWidth = props.strokeWidth ?? 1.8;
+        cx.lineCap = "round";
+        cx.lineJoin = "round";
+        const paths = ICON_PATHS[props.name];
+        for (let i = 0; i < paths.length; i++) {
+          const p = new Path2D(paths[i]);
+          if (props.filled) {
+            cx.fill(p);
+          }
+          cx.stroke(p);
+        }
+        cx.restore();
+      }}
+    />
+  );
+}
+
+function MatchBadge(props: {
+  matchType?: "both" | "semantic" | "fts";
+  semanticScore?: number | null;
+}) {
+  const t = props.matchType;
+  if (!t) return null;
+  if (t === "both") {
+    return (
+      <View class="px-1.5 py-[1px] rounded bg-[#2563EB]/[0.10] dark:bg-[#2563EB]/[0.22]">
+        <Text class="text-[10px] font-medium text-[#2563EB] dark:text-[#93C5FD]">
+          双命中
+        </Text>
+      </View>
+    );
+  }
+  if (t === "semantic") {
+    const pct =
+      props.semanticScore != null ? Math.round(props.semanticScore * 100) : null;
+    return (
+      <View class="px-1.5 py-[1px] rounded bg-[#2563EB]/[0.08] dark:bg-[#2563EB]/[0.18]">
+        <Text
+          class="text-[10px] font-medium text-[#2563EB] dark:text-[#93C5FD]"
+          style={{ fontVariant: ["tabular-nums"] }}
+        >
+          {pct !== null ? `语义 ${pct}%` : "语义"}
+        </Text>
+      </View>
+    );
+  }
+  return (
+    <View class="px-1.5 py-[1px] rounded bg-black/[0.05] dark:bg-white/[0.08]">
+      <Text class="text-[10px] text-[#71717A] dark:text-[#A1A1AA]">字面</Text>
+    </View>
+  );
+}
+
+const TOOLS: { id: ToolKind; label: string; icon: IconName; keyHint: string }[] = [
+  { id: "view", label: "浏览", icon: "cursor", keyHint: "1" },
+  { id: "pen", label: "画笔", icon: "pen", keyHint: "2" },
+  { id: "highlighter", label: "高亮", icon: "highlighter", keyHint: "3" },
+  { id: "rect", label: "框选", icon: "rect", keyHint: "4" },
+  { id: "arrow", label: "箭头", icon: "arrow", keyHint: "5" },
+  { id: "line", label: "趋势线", icon: "line", keyHint: "6" },
 ];
 
 const INK_COLORS = [
-  { hex: "#DC2626", name: "红" },
-  { hex: "#2563EB", name: "蓝" },
-  { hex: "#16A34A", name: "绿" },
+  { hex: "#DC2626", name: "朱红" },
+  { hex: "#2563EB", name: "钴蓝" },
+  { hex: "#16A34A", name: "翠绿" },
   { hex: "#D97706", name: "琥珀" },
 ];
 
@@ -110,7 +292,7 @@ const TOOL_LABELS: Record<ToolKind, string> = {
   line: "趋势线",
 };
 
-const QUICK_TERMS = ["楔形底", "扩张三角形", "MTR", "H2 牛旗"];
+const QUICK_TERMS = ["楔形底", "扩张三角形", "MTR", "H2 牛旗", "双底牛旗", "衰竭缺口"];
 
 function buildPageUrl(fileName: string, filePage: number, width = 1800): string {
   return `${API_BASE}/api/page?file=${encodeURIComponent(fileName)}&page=${filePage}&width=${width}`;
@@ -190,21 +372,37 @@ function drawAnnotation(
     const headLen = 12;
     cx.beginPath();
     cx.moveTo(x2, y2);
-    cx.lineTo(x2 - headLen * Math.cos(angle - Math.PI / 6), y2 - headLen * Math.sin(angle - Math.PI / 6));
-    cx.lineTo(x2 - headLen * Math.cos(angle + Math.PI / 6), y2 - headLen * Math.sin(angle + Math.PI / 6));
+    cx.lineTo(
+      x2 - headLen * Math.cos(angle - Math.PI / 6),
+      y2 - headLen * Math.sin(angle - Math.PI / 6)
+    );
+    cx.lineTo(
+      x2 - headLen * Math.cos(angle + Math.PI / 6),
+      y2 - headLen * Math.sin(angle + Math.PI / 6)
+    );
     cx.closePath();
     cx.fill();
   }
   cx.restore();
 }
 
-function App() {
+function MainWorkspace() {
   // Layout visibility
   const showSidebar = signal(true);
-  const showInspector = signal(true);
+  const showInspector = signal(false);
   const leftTab = signal<LeftTab>("search");
+  const inspectorTab = signal<InspectorTab>("note");
 
-  // Search & catalog state
+  // Command Search Palette (⌘K)
+  const paletteOpen = signal(false);
+  const paletteQuery = signal("");
+  const paletteResults = signal<SearchResult[]>([]);
+  const paletteLoading = signal(false);
+  const paletteIndex = signal(0);
+  const paletteSemanticUsed = signal(false);
+  const paletteElapsedMs = signal(0);
+
+  // Sidebar search & catalog state
   const query = signal("");
   const sectionFilter = signal("");
   const mode = signal<"fts" | "hybrid">("fts");
@@ -215,6 +413,7 @@ function App() {
   const annotatedPages = signal<AnnotatedPageItem[]>([]);
   const loading = signal(false);
   const elapsedMs = signal(0);
+  const lastSemanticUsed = signal(false);
   const errorMsg = signal<string | null>(null);
 
   // Active page state
@@ -224,7 +423,9 @@ function App() {
   const annotations = signal<AnnotationItem[]>([]);
   const bookmarked = signal(false);
   const noteDraft = signal("");
+  const noteDirty = signal(false);
   const noteSavedHint = signal<string | null>(null);
+  const copiedHint = signal(false);
 
   // Annotation toolbar & canvas state
   const activeTool = signal<ToolKind>("view");
@@ -237,8 +438,9 @@ function App() {
     payload: AnnotationPayload;
   } | null>(null);
 
-  let searchInputRef: InputRef | null = null;
+  let paletteInputRef: InputRef | null = null;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
+  let paletteTimer: ReturnType<typeof setTimeout> | null = null;
 
   async function refreshUserLists() {
     try {
@@ -283,15 +485,16 @@ function App() {
       await refreshUserLists();
       errorMsg.set(null);
     } catch {
-      errorMsg.set("未连接到本地检索服务（请先运行 python3 server/app.py）");
+      errorMsg.set("未连接到本地检索服务");
     }
   }
 
-  async function runSearch(q: string, searchMode: "fts" | "hybrid") {
+  async function runSearch(q: string, searchMode: "fts" | "hybrid", autoOpen = false) {
     const trimmed = q.trim();
     if (!trimmed) {
       results.set([]);
       elapsedMs.set(0);
+      lastSemanticUsed.set(false);
       return;
     }
     loading.set(true);
@@ -303,17 +506,51 @@ function App() {
       const data = (await res.json()) as {
         results: SearchResult[];
         elapsed_ms: number;
+        semantic_used?: boolean;
       };
       results.set(data.results || []);
       elapsedMs.set(data.elapsed_ms || 0);
+      lastSemanticUsed.set(Boolean(data.semantic_used));
       errorMsg.set(null);
-      if (data.results && data.results.length > 0) {
+      if (autoOpen && data.results && data.results.length > 0) {
         openPage(data.results[0].file_name, data.results[0].file_page);
       }
     } catch {
-      errorMsg.set("检索请求失败，请确认本地服务已启动");
+      errorMsg.set("检索请求失败");
     } finally {
       loading.set(false);
+    }
+  }
+
+  async function runPaletteSearch(q: string, searchMode: "fts" | "hybrid") {
+    const trimmed = q.trim();
+    if (!trimmed) {
+      paletteResults.set([]);
+      paletteIndex.set(0);
+      paletteSemanticUsed.set(false);
+      paletteElapsedMs.set(0);
+      return;
+    }
+    paletteLoading.set(true);
+    try {
+      const res = await fetch(
+        `${API_BASE}/api/search?q=${encodeURIComponent(trimmed)}&mode=${searchMode}&limit=16`
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as {
+        results: SearchResult[];
+        elapsed_ms?: number;
+        semantic_used?: boolean;
+      };
+      paletteResults.set(data.results || []);
+      paletteSemanticUsed.set(Boolean(data.semantic_used));
+      paletteElapsedMs.set(data.elapsed_ms || 0);
+      paletteIndex.set(0);
+    } catch {
+      paletteResults.set([]);
+      paletteSemanticUsed.set(false);
+    } finally {
+      paletteLoading.set(false);
     }
   }
 
@@ -322,6 +559,7 @@ function App() {
     selectedPage.set(filePage);
     draftAnn.set(null);
     noteSavedHint.set(null);
+    noteDirty.set(false);
     try {
       const res = await fetch(
         `${API_BASE}/api/page_info?file=${encodeURIComponent(fileName)}&page=${filePage}`
@@ -336,6 +574,39 @@ function App() {
     } catch {
       // Keep chart image preview working
     }
+  }
+
+  function goPrevPage() {
+    const prev = pageInfo()?.prev;
+    if (prev) openPage(prev.file_name, prev.file_page);
+  }
+
+  function goNextPage() {
+    const next = pageInfo()?.next;
+    if (next) openPage(next.file_name, next.file_page);
+  }
+
+  function openPalette() {
+    const opening = !paletteOpen();
+    paletteOpen.set(opening);
+    if (opening) {
+      if (query().trim() && !paletteQuery().trim()) {
+        paletteQuery.set(query());
+        runPaletteSearch(query(), mode());
+      }
+      setTimeout(() => {
+        paletteInputRef?.focus();
+      }, 20);
+    }
+  }
+
+  function selectPaletteResult(item: SearchResult) {
+    paletteOpen.set(false);
+    query.set(paletteQuery());
+    results.set(paletteResults());
+    lastSemanticUsed.set(paletteSemanticUsed());
+    elapsedMs.set(paletteElapsedMs());
+    openPage(item.file_name, item.file_page);
   }
 
   async function saveDraftAnnotation(draft: {
@@ -451,12 +722,25 @@ function App() {
         }),
       });
       if (res.ok) {
+        noteDirty.set(false);
         noteSavedHint.set("已保存");
         refreshUserLists();
-        setTimeout(() => noteSavedHint.set(null), 1500);
+        setTimeout(() => noteSavedHint.set(null), 1600);
       }
     } catch {
       noteSavedHint.set("保存失败");
+    }
+  }
+
+  async function copyRawText() {
+    const raw = pageInfo()?.raw_text;
+    if (!raw) return;
+    try {
+      await Clipboard.writeText(raw);
+      copiedHint.set(true);
+      setTimeout(() => copiedHint.set(false), 1500);
+    } catch {
+      // ignore
     }
   }
 
@@ -465,8 +749,16 @@ function App() {
     if (leftTab() !== "search") leftTab.set("search");
     if (searchTimer) clearTimeout(searchTimer);
     searchTimer = setTimeout(() => {
-      runSearch(val, mode());
+      runSearch(val, mode(), false);
     }, 180);
+  }
+
+  function schedulePaletteSearch(val: string) {
+    paletteQuery.set(val);
+    if (paletteTimer) clearTimeout(paletteTimer);
+    paletteTimer = setTimeout(() => {
+      runPaletteSearch(val, mode());
+    }, 140);
   }
 
   function getFilteredSections(): SectionItem[] {
@@ -476,49 +768,277 @@ function App() {
     return all.filter((s) => s.section_title.toLowerCase().includes(q));
   }
 
-  // Register desktop keyboard shortcuts
-  keymap.bind({
-    "mod+k": () => {
-      showSidebar.set(true);
-      leftTab.set("search");
-      searchInputRef?.focus();
-    },
-    "mod+z": () => undoLastAnnotation(),
-    "mod+b": () => toggleBookmark(),
-    "mod+\\": () => showSidebar.update((v) => !v),
-    "mod+i": () => showInspector.update((v) => !v),
-    escape: () => {
-      activeTool.set("view");
-      draftAnn.set(null);
-    },
+  function toggleSearchMode() {
+    const s = stats();
+    if (!s?.semantic_ready) return;
+    const next = mode() === "hybrid" ? "fts" : "hybrid";
+    mode.set(next);
+    if (query().trim()) runSearch(query(), next, false);
+    if (paletteOpen() && paletteQuery().trim()) runPaletteSearch(paletteQuery(), next);
+  }
+
+  // ============================================================================
+  // Native macOS Menu Bar + Bulletproof Global & Context Keyboard Shortcuts
+  // ============================================================================
+
+  effect(() => {
+    const sidebarVisible = showSidebar();
+    const inspectorVisible = showInspector();
+    const isBookmarked = bookmarked();
+    const hasPrev = Boolean(pageInfo()?.prev);
+    const hasNext = Boolean(pageInfo()?.next);
+
+    Menu.setApplicationMenu([
+      {
+        label: "BPA 图表百科",
+        submenu: [
+          { role: "about", label: "关于 BPA 图表百科" },
+          { type: "separator" },
+          { role: "hide", label: "隐藏 BPA 图表百科" },
+          { role: "hideOthers", label: "隐藏其他" },
+          { role: "showAll", label: "全部显示" },
+          { type: "separator" },
+          { role: "quit", label: "退出 BPA 图表百科" },
+        ],
+      },
+      {
+        label: "编辑",
+        submenu: [
+          {
+            label: "撤销画布标注",
+            shortcut: "mod+z",
+            when: "notEditing",
+            disabled: annotations().length === 0,
+            onSelect: () => undoLastAnnotation(),
+          },
+          { type: "separator" },
+          { role: "cut", label: "剪切" },
+          { role: "copy", label: "复制" },
+          { role: "paste", label: "粘贴" },
+          { role: "selectAll", label: "全选" },
+        ],
+      },
+      {
+        label: "导航",
+        submenu: [
+          {
+            label: "快速检索…",
+            shortcut: "mod+k",
+            when: "always",
+            onSelect: () => openPalette(),
+          },
+          { type: "separator" },
+          {
+            label: "上一页",
+            shortcut: "mod+[",
+            when: "always",
+            disabled: !hasPrev,
+            onSelect: () => goPrevPage(),
+          },
+          {
+            label: "下一页",
+            shortcut: "mod+]",
+            when: "always",
+            disabled: !hasNext,
+            onSelect: () => goNextPage(),
+          },
+          { type: "separator" },
+          {
+            label: isBookmarked ? "取消收藏当前页" : "收藏当前页",
+            shortcut: "mod+b",
+            when: "always",
+            onSelect: () => toggleBookmark(),
+          },
+          {
+            label: "保存本页笔记",
+            shortcut: "mod+s",
+            when: "always",
+            onSelect: () => saveNote(),
+          },
+        ],
+      },
+      {
+        label: "视图",
+        submenu: [
+          {
+            label: sidebarVisible ? "隐藏侧边栏" : "显示侧边栏",
+            shortcut: "mod+\\",
+            when: "always",
+            onSelect: () => showSidebar.update((v) => !v),
+          },
+          {
+            label: inspectorVisible ? "隐藏页面检视" : "显示页面检视",
+            shortcut: "mod+i",
+            when: "always",
+            onSelect: () => showInspector.update((v) => !v),
+          },
+          { type: "separator" },
+          { role: "toggleFullScreen", label: "进入全屏" },
+        ],
+      },
+      {
+        label: "窗口",
+        submenu: [
+          { role: "minimize", label: "最小化" },
+          { role: "zoom", label: "缩放" },
+          { type: "separator" },
+          { role: "close", label: "关闭窗口" },
+        ],
+      },
+    ]);
   });
+
+  // Always-active global shortcuts (work even inside text inputs)
+  keymap.bind(
+    {
+      "mod+k": () => openPalette(),
+      "mod+b": () => toggleBookmark(),
+      "mod+s": () => saveNote(),
+      "mod+\\": () => showSidebar.update((v) => !v),
+      "mod+i": () => showInspector.update((v) => !v),
+      escape: () => {
+        if (paletteOpen()) {
+          paletteOpen.set(false);
+        } else {
+          activeTool.set("view");
+          draftAnn.set(null);
+        }
+      },
+    },
+    { when: "always", overFocused: true }
+  );
+
+  // Page turning with modifier (always active, supports key repeat)
+  keymap.bind(
+    {
+      "mod+[": () => goPrevPage(),
+      "mod+]": () => goNextPage(),
+    },
+    { when: "always", repeat: true, overFocused: true }
+  );
+
+  // Palette navigation only while ⌘K overlay is open (so ↑↓ work normally inside note inputs)
+  effect(() => {
+    if (!paletteOpen()) return;
+    return keymap.bind(
+      {
+        down: () => {
+          const list = paletteResults();
+          if (list.length > 0) {
+            paletteIndex.update((i) => (i + 1) % list.length);
+          }
+        },
+        up: () => {
+          const list = paletteResults();
+          if (list.length > 0) {
+            paletteIndex.update((i) => (i - 1 + list.length) % list.length);
+          }
+        },
+      },
+      { when: "always", repeat: true, overFocused: true }
+    );
+  });
+
+  // Direct page turning when NOT editing text
+  keymap.bind(
+    {
+      left: () => {
+        if (!paletteOpen()) goPrevPage();
+      },
+      right: () => {
+        if (!paletteOpen()) goNextPage();
+      },
+      up: () => {
+        if (!paletteOpen()) goPrevPage();
+      },
+      down: () => {
+        if (!paletteOpen()) goNextPage();
+      },
+      pageup: () => {
+        if (!paletteOpen()) goPrevPage();
+      },
+      pagedown: () => {
+        if (!paletteOpen()) goNextPage();
+      },
+      k: () => {
+        if (!paletteOpen()) goPrevPage();
+      },
+      j: () => {
+        if (!paletteOpen()) goNextPage();
+      },
+      "[": () => {
+        if (!paletteOpen()) goPrevPage();
+      },
+      "]": () => {
+        if (!paletteOpen()) goNextPage();
+      },
+      "shift+space": () => {
+        if (!paletteOpen()) goPrevPage();
+      },
+      space: () => {
+        if (!paletteOpen()) goNextPage();
+      },
+    },
+    { when: "notEditing", repeat: true, overFocused: "pointer" }
+  );
+
+  // Quick tool switch 1-6 & Undo when not editing
+  keymap.bind(
+    {
+      "1": () => activeTool.set("view"),
+      "2": () => activeTool.set("pen"),
+      "3": () => activeTool.set("highlighter"),
+      "4": () => activeTool.set("rect"),
+      "5": () => activeTool.set("arrow"),
+      "6": () => activeTool.set("line"),
+      "mod+z": () => undoLastAnnotation(),
+    },
+    { when: "notEditing" }
+  );
 
   effect(() => {
     loadInitial();
   });
 
+  // Responsive guard: auto-hide inspector if window becomes narrow (< 1080px)
+  effect(() => {
+    const ws = windowSize();
+    if (ws.width > 0 && ws.width < 1080 && showSidebar() && showInspector()) {
+      showInspector.set(false);
+    }
+  });
+
   return (
-    <View class="flex-1 flex-row bg-[#FAFAFA] dark:bg-[#09090B]">
-      {/* ================= LEFT SIDEBAR (Search / Catalog / Bookmarks / Annotated) ================= */}
+    <View class="flex-1 flex-row overflow-hidden bg-[#F3F3F5] dark:bg-[#0A0A0C]">
+      {/* ================= LEFT SIDEBAR ================= */}
       {() =>
         showSidebar() ? (
-          <View class="w-[316px] flex-col border-r border-black/[0.08] dark:border-white/[0.08] bg-white dark:bg-[#111113]">
-            {/* Colinear Top Bar (h-12) */}
-            <View class="h-12 px-4 flex-row items-center justify-between border-b border-black/[0.08] dark:border-white/[0.08]">
-              <Text class="text-[14px] font-semibold tracking-tight text-[#09090B] dark:text-[#FAFAFA]">
+          <View class="w-[272px] shrink-0 flex-col overflow-hidden border-r border-black/[0.08] dark:border-white/[0.08] bg-[#F8F8F9] dark:bg-[#111113]">
+            {/* Colinear Unified Top Bar (h-12) with macOS Traffic Light Clearance */}
+            <View
+              class="h-12 pr-3 flex-row items-center justify-between border-b border-black/[0.08] dark:border-white/[0.08]"
+              style={{ paddingLeft: Math.max(14, titleBar().left + 8) }}
+              desktop={{ windowDrag: true }}
+            >
+              <Text
+                class="text-[13px] font-semibold tracking-tight text-[#09090B] dark:text-[#FAFAFA]"
+                numberOfLines={1}
+              >
                 BPA 图表百科
               </Text>
-              <Text class="text-[11px] text-[#71717A] dark:text-[#A1A1AA]">
-                {() => {
-                  const s = stats();
-                  return s ? `${s.total_pages} 页` : "连接中";
-                }}
-              </Text>
+              <View
+                role="button"
+                tooltip={<Text class="text-[11px]">收起侧边栏 (⌘\)</Text>}
+                onPress={() => showSidebar.set(false)}
+                class="w-7 h-7 rounded-md items-center justify-center hover:bg-black/[0.05] dark:hover:bg-white/[0.08] active:scale-[0.96]"
+              >
+                <VectorIcon name="sidebar" size={15} />
+              </View>
             </View>
 
-            {/* 4-Tab Segmented Switcher (Concentric Radius: rounded-lg p-1 -> rounded-md) */}
+            {/* 4-Tab Segmented Control (Concentric Radius: rounded-lg p-0.5 -> rounded-[6px]) */}
             <View class="px-3 pt-3 pb-2">
-              <View class="flex-row p-1 rounded-lg bg-[#F4F4F5] dark:bg-[#18181B]">
+              <View class="flex-row p-0.5 rounded-lg bg-black/[0.05] dark:bg-white/[0.06]">
                 {(
                   [
                     { id: "search", label: "检索" },
@@ -537,8 +1057,13 @@ function App() {
                     }}
                     class={
                       leftTab() === tab.id
-                        ? "flex-1 h-7 rounded-md items-center justify-center bg-white dark:bg-[#27272A]"
-                        : "flex-1 h-7 rounded-md items-center justify-center"
+                        ? "flex-1 h-7 rounded-[6px] items-center justify-center bg-white dark:bg-[#27272A]"
+                        : "flex-1 h-7 rounded-[6px] items-center justify-center hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
+                    }
+                    style={
+                      leftTab() === tab.id
+                        ? { boxShadow: "0 1px 2px rgba(0,0,0,0.06)" }
+                        : undefined
                     }
                   >
                     <Text
@@ -555,21 +1080,19 @@ function App() {
               </View>
             </View>
 
-            {/* Tab-specific search/filter header */}
+            {/* Tab Search / Filter Input */}
             {() =>
               leftTab() === "search" ? (
-                <View class="px-3 pb-3 gap-2 border-b border-black/[0.06] dark:border-white/[0.06]">
-                  <View class="flex-row items-center gap-1.5">
+                <View class="px-3 pb-2.5 gap-2">
+                  <View class="flex-row items-center h-8 px-2.5 gap-2 rounded-lg bg-white dark:bg-[#18181B] border border-black/[0.08] dark:border-white/[0.08]">
+                    <VectorIcon name="search" size={13} color="#71717A" />
                     <Input
-                      ref={(r) => {
-                        searchInputRef = r;
-                      }}
-                      class="flex-1 h-9 px-3 rounded-lg bg-[#F4F4F5] dark:bg-[#18181B] border border-black/[0.08] dark:border-white/[0.08] text-[13px] text-[#09090B] dark:text-[#FAFAFA]"
-                      placeholder="搜索形态、术语或白话描述 (⌘K)"
+                      class="flex-1 min-w-0 h-8 text-[12px] text-[#09090B] dark:text-[#FAFAFA] bg-transparent"
+                      placeholder="搜索形态、术语…"
                       value={query()}
                       submitBehavior="submit"
                       onChange={(e) => scheduleSearch(e.value)}
-                      onSubmit={(e) => runSearch(e.text, mode())}
+                      onSubmit={(e) => runSearch(e.text, mode(), true)}
                     />
                     {() =>
                       query().length > 0 ? (
@@ -579,135 +1102,145 @@ function App() {
                             query.set("");
                             results.set([]);
                             elapsedMs.set(0);
+                            lastSemanticUsed.set(false);
                           }}
-                          class="h-9 px-2.5 rounded-lg items-center justify-center bg-[#F4F4F5] dark:bg-[#18181B]"
+                          class="w-4 h-4 rounded-full items-center justify-center hover:bg-black/[0.08] dark:hover:bg-white/[0.12]"
                         >
-                          <Text class="text-[12px] text-[#71717A]">清除</Text>
+                          <VectorIcon name="x" size={11} color="#71717A" />
                         </View>
-                      ) : null
+                      ) : (
+                        <View
+                          role="button"
+                          onPress={() => openPalette()}
+                          class="px-1.5 py-0.5 rounded bg-black/[0.05] dark:bg-white/[0.08]"
+                        >
+                          <Text class="text-[10px] font-medium text-[#71717A] dark:text-[#A1A1AA]">
+                            ⌘K
+                          </Text>
+                        </View>
+                      )
                     }
                   </View>
 
-                  <View class="flex-row items-center gap-1.5 flex-wrap">
-                    {QUICK_TERMS.map((term) => (
-                      <View
-                        role="button"
-                        onPress={() => {
-                          query.set(term);
-                          runSearch(term, mode());
-                        }}
-                        class="px-2 py-1 rounded-md bg-[#F4F4F5] dark:bg-[#18181B]"
-                      >
-                        <Text class="text-[11px] text-[#52525B] dark:text-[#A1A1AA]">{term}</Text>
+                  {() =>
+                    query().trim().length === 0 ? (
+                      <View class="flex-row items-center gap-1.5 flex-wrap">
+                        {QUICK_TERMS.slice(0, 4).map((term) => (
+                          <View
+                            role="button"
+                            onPress={() => {
+                              query.set(term);
+                              runSearch(term, mode(), true);
+                            }}
+                            class="px-2 py-0.5 rounded-md bg-black/[0.04] dark:bg-white/[0.06] hover:bg-black/[0.08] dark:hover:bg-white/[0.1]"
+                          >
+                            <Text class="text-[11px] text-[#52525B] dark:text-[#A1A1AA]">
+                              {term}
+                            </Text>
+                          </View>
+                        ))}
                       </View>
-                    ))}
-                  </View>
-
-                  <View class="flex-row items-center justify-between pt-0.5">
-                    <Text class="text-[11px] text-[#71717A] dark:text-[#A1A1AA]">
-                      {() => {
-                        if (errorMsg()) return errorMsg()!;
-                        if (loading()) return "检索中...";
-                        if (query().trim().length > 0) {
-                          return `${results().length} 条命中 · ${elapsedMs()} ms`;
-                        }
-                        return "支持组合词与语义检索";
-                      }}
-                    </Text>
-                    <View
-                      role="button"
-                      onPress={() => {
-                        const s = stats();
-                        if (!s?.semantic_ready) return;
-                        const next = mode() === "hybrid" ? "fts" : "hybrid";
-                        mode.set(next);
-                        if (query().trim()) runSearch(query(), next);
-                      }}
-                      class={
-                        stats()?.semantic_ready && mode() === "hybrid"
-                          ? "px-2 py-0.5 rounded bg-[#EFF6FF] dark:bg-[#1E3A8A]/40"
-                          : "px-2 py-0.5 rounded bg-[#F4F4F5] dark:bg-[#18181B]"
-                      }
-                    >
-                      <Text
-                        class={
-                          stats()?.semantic_ready && mode() === "hybrid"
-                            ? "text-[11px] font-medium text-[#2563EB] dark:text-[#93C5FD]"
-                            : "text-[11px] text-[#71717A] dark:text-[#A1A1AA]"
-                        }
-                      >
-                        {() =>
-                          stats()?.semantic_ready
-                            ? mode() === "hybrid"
-                              ? "混合语义"
-                              : "纯全文"
-                            : "FTS5 全文"
-                        }
-                      </Text>
-                    </View>
-                  </View>
+                    ) : (
+                      <View class="flex-row items-center justify-between px-0.5">
+                        <Text
+                          class="text-[11px] text-[#71717A] dark:text-[#A1A1AA]"
+                          style={{ fontVariant: ["tabular-nums"] }}
+                        >
+                          {() => {
+                            if (errorMsg()) return errorMsg()!;
+                            if (loading()) return "检索中…";
+                            return `${results().length} 条命中 · ${lastSemanticUsed() ? "混合语义" : "纯字面"} · ${elapsedMs()} ms`;
+                          }}
+                        </Text>
+                      </View>
+                    )
+                  }
                 </View>
               ) : leftTab() === "sections" ? (
-                <View class="px-3 pb-3 border-b border-black/[0.06] dark:border-white/[0.06]">
-                  <Input
-                    class="h-9 px-3 rounded-lg bg-[#F4F4F5] dark:bg-[#18181B] border border-black/[0.08] dark:border-white/[0.08] text-[13px] text-[#09090B] dark:text-[#FAFAFA]"
-                    placeholder="筛选 585 个小节标题..."
-                    value={sectionFilter()}
-                    onChange={(e) => sectionFilter.set(e.value)}
-                  />
+                <View class="px-3 pb-2.5">
+                  <View class="flex-row items-center h-8 px-2.5 gap-2 rounded-lg bg-white dark:bg-[#18181B] border border-black/[0.08] dark:border-white/[0.08]">
+                    <VectorIcon name="search" size={13} color="#71717A" />
+                    <Input
+                      class="flex-1 min-w-0 h-8 text-[12px] text-[#09090B] dark:text-[#FAFAFA] bg-transparent"
+                      placeholder="筛选 585 个小节…"
+                      value={sectionFilter()}
+                      onChange={(e) => sectionFilter.set(e.value)}
+                    />
+                  </View>
                 </View>
               ) : null
             }
 
-            {/* Tab Lists */}
+            {/* Scrollable List Body */}
             {() => {
               const tab = leftTab();
               if (tab === "search") {
                 return (
                   <List
                     class="flex-1"
+                    contentClass="px-2 pb-2"
                     each={results()}
                     keyExtractor={(item) => String(item.id)}
                     empty={
-                      <View class="p-8 items-center justify-center gap-1.5">
-                        <Text class="text-[13px] font-medium text-[#52525B] dark:text-[#A1A1AA]">
-                          {query().trim() ? "未找到匹配图注" : "输入关键词开始检索"}
+                      <View class="px-5 py-12 items-center justify-center gap-1.5">
+                        <Text class="text-[12px] font-medium text-[#52525B] dark:text-[#A1A1AA]">
+                          {query().trim() ? "未找到匹配图注" : "输入关键词或按 ⌘K 检索"}
                         </Text>
-                        <Text class="text-[11px] text-[#71717A]">
-                          {query().trim() ? "尝试缩短关键词或切换语义模式" : "例如：双底牛旗、衰竭缺口、4-8个跳动点"}
+                        <Text class="text-[11px] text-[#71717A] text-center leading-relaxed">
+                          {query().trim()
+                            ? "尝试缩短关键词或切换语义模式"
+                            : "支持形态术语与白话语义检索"}
                         </Text>
                       </View>
                     }
                   >
-                    {(item) => (
-                      <View
-                        role="button"
-                        onPress={() => openPage(item().file_name, item().file_page)}
-                        class={
-                          selectedFile() === item().file_name && selectedPage() === item().file_page
-                            ? "px-4 py-3 border-b border-black/[0.05] dark:border-white/[0.05] bg-[#EFF6FF] dark:bg-[#1E293B]"
-                            : "px-4 py-3 border-b border-black/[0.05] dark:border-white/[0.05]"
-                        }
-                      >
-                        <View class="flex-row items-center justify-between gap-2">
+                    {(item) => {
+                      const isActive = () =>
+                        selectedFile() === item().file_name &&
+                        selectedPage() === item().file_page;
+                      return (
+                        <View
+                          role="button"
+                          onPress={() => openPage(item().file_name, item().file_page)}
+                          class={
+                            isActive()
+                              ? "px-2.5 py-2.5 mb-0.5 rounded-lg bg-[#2563EB]/[0.10] dark:bg-[#2563EB]/[0.20]"
+                              : "px-2.5 py-2.5 mb-0.5 rounded-lg hover:bg-black/[0.04] dark:hover:bg-white/[0.05]"
+                          }
+                        >
+                          <View class="flex-row items-center justify-between gap-2">
+                            <Text
+                              class={
+                                isActive()
+                                  ? "flex-1 min-w-0 text-[12px] font-medium text-[#1D4ED8] dark:text-[#93C5FD]"
+                                  : "flex-1 min-w-0 text-[12px] font-medium text-[#09090B] dark:text-[#FAFAFA]"
+                              }
+                              numberOfLines={1}
+                            >
+                              {item().section_title}
+                            </Text>
+                            <View class="flex-row items-center gap-1.5 shrink-0">
+                              <MatchBadge
+                                matchType={item().match_type}
+                                semanticScore={item().semantic_score}
+                              />
+                              <Text
+                                class="text-[11px] text-[#71717A] dark:text-[#A1A1AA]"
+                                style={{ fontVariant: ["tabular-nums"] }}
+                              >
+                                {`P.${item().book_page}`}
+                              </Text>
+                            </View>
+                          </View>
                           <Text
-                            class={
-                              selectedFile() === item().file_name && selectedPage() === item().file_page
-                                ? "flex-1 text-[13px] font-medium text-[#1D4ED8] dark:text-[#93C5FD]"
-                                : "flex-1 text-[13px] font-medium text-[#09090B] dark:text-[#FAFAFA]"
-                            }
+                            class="mt-1 text-[11px] leading-relaxed text-[#71717A] dark:text-[#A1A1AA]"
+                            numberOfLines={2}
                           >
-                            {item().section_title}
-                          </Text>
-                          <Text class="text-[11px] text-[#71717A] dark:text-[#A1A1AA]">
-                            {`P.${item().book_page}`}
+                            {item().snippet}
                           </Text>
                         </View>
-                        <Text class="mt-1 text-[12px] leading-relaxed text-[#71717A] dark:text-[#A1A1AA]">
-                          {item().snippet}
-                        </Text>
-                      </View>
-                    )}
+                      );
+                    }}
                   </List>
                 );
               }
@@ -715,29 +1248,45 @@ function App() {
                 return (
                   <List
                     class="flex-1"
+                    contentClass="px-2 pb-2"
                     each={getFilteredSections()}
                     keyExtractor={(item) => String(item.id)}
                   >
-                    {(item) => (
-                      <View
-                        role="button"
-                        onPress={() => openPage(item().file_name, item().file_page)}
-                        class={
-                          selectedFile() === item().file_name && selectedPage() === item().file_page
-                            ? "px-4 py-2.5 border-b border-black/[0.05] dark:border-white/[0.05] bg-[#EFF6FF] dark:bg-[#1E293B]"
-                            : "px-4 py-2.5 border-b border-black/[0.05] dark:border-white/[0.05]"
-                        }
-                      >
-                        <View class="flex-row items-center justify-between gap-2">
-                          <Text class="flex-1 text-[13px] text-[#09090B] dark:text-[#FAFAFA]">
-                            {item().section_title}
-                          </Text>
-                          <Text class="text-[11px] text-[#71717A] dark:text-[#A1A1AA]">
-                            {`P.${item().book_page}`}
-                          </Text>
+                    {(item) => {
+                      const isActive = () =>
+                        selectedFile() === item().file_name &&
+                        selectedPage() === item().file_page;
+                      return (
+                        <View
+                          role="button"
+                          onPress={() => openPage(item().file_name, item().file_page)}
+                          class={
+                            isActive()
+                              ? "px-2.5 py-2 mb-0.5 rounded-lg bg-[#2563EB]/[0.10] dark:bg-[#2563EB]/[0.20]"
+                              : "px-2.5 py-2 mb-0.5 rounded-lg hover:bg-black/[0.04] dark:hover:bg-white/[0.05]"
+                          }
+                        >
+                          <View class="flex-row items-center justify-between gap-2">
+                            <Text
+                              class={
+                                isActive()
+                                  ? "flex-1 min-w-0 text-[12px] font-medium text-[#1D4ED8] dark:text-[#93C5FD]"
+                                  : "flex-1 min-w-0 text-[12px] text-[#09090B] dark:text-[#FAFAFA]"
+                              }
+                              numberOfLines={1}
+                            >
+                              {item().section_title}
+                            </Text>
+                            <Text
+                              class="text-[11px] text-[#71717A] dark:text-[#A1A1AA] shrink-0"
+                              style={{ fontVariant: ["tabular-nums"] }}
+                            >
+                              {`P.${item().book_page}`}
+                            </Text>
+                          </View>
                         </View>
-                      </View>
-                    )}
+                      );
+                    }}
                   </List>
                 );
               }
@@ -745,202 +1294,266 @@ function App() {
                 return (
                   <List
                     class="flex-1"
+                    contentClass="px-2 pb-2"
                     each={bookmarks()}
                     keyExtractor={(item) => `${item.file_name}:${item.file_page}`}
                     empty={
-                      <View class="p-8 items-center justify-center">
-                        <Text class="text-[13px] text-[#71717A]">暂无收藏页（按 ⌘B 收藏当前页）</Text>
+                      <View class="px-5 py-12 items-center justify-center gap-1">
+                        <Text class="text-[12px] font-medium text-[#52525B] dark:text-[#A1A1AA]">
+                          暂无收藏页
+                        </Text>
+                        <Text class="text-[11px] text-[#71717A]">按 ⌘B 收藏当前图页</Text>
                       </View>
                     }
                   >
-                    {(item) => (
-                      <View
-                        role="button"
-                        onPress={() => openPage(item().file_name, item().file_page)}
-                        class={
-                          selectedFile() === item().file_name && selectedPage() === item().file_page
-                            ? "px-4 py-3 border-b border-black/[0.05] dark:border-white/[0.05] bg-[#EFF6FF] dark:bg-[#1E293B]"
-                            : "px-4 py-3 border-b border-black/[0.05] dark:border-white/[0.05]"
-                        }
-                      >
-                        <View class="flex-row items-center justify-between gap-2">
-                          <Text class="flex-1 text-[13px] font-medium text-[#09090B] dark:text-[#FAFAFA]">
-                            {item().section_title}
-                          </Text>
-                          <Text class="text-[11px] text-[#71717A]">{`P.${item().book_page}`}</Text>
+                    {(item) => {
+                      const isActive = () =>
+                        selectedFile() === item().file_name &&
+                        selectedPage() === item().file_page;
+                      return (
+                        <View
+                          role="button"
+                          onPress={() => openPage(item().file_name, item().file_page)}
+                          class={
+                            isActive()
+                              ? "px-2.5 py-2.5 mb-0.5 rounded-lg bg-[#2563EB]/[0.10] dark:bg-[#2563EB]/[0.20]"
+                              : "px-2.5 py-2.5 mb-0.5 rounded-lg hover:bg-black/[0.04] dark:hover:bg-white/[0.05]"
+                          }
+                        >
+                          <View class="flex-row items-center justify-between gap-2">
+                            <Text
+                              class="flex-1 min-w-0 text-[12px] font-medium text-[#09090B] dark:text-[#FAFAFA]"
+                              numberOfLines={1}
+                            >
+                              {item().section_title}
+                            </Text>
+                            <Text
+                              class="text-[11px] text-[#71717A] shrink-0"
+                              style={{ fontVariant: ["tabular-nums"] }}
+                            >
+                              {`P.${item().book_page}`}
+                            </Text>
+                          </View>
+                          <Text class="mt-0.5 text-[11px] text-[#71717A]">{item().created_at}</Text>
                         </View>
-                        <Text class="mt-0.5 text-[11px] text-[#71717A]">{item().created_at}</Text>
-                      </View>
-                    )}
+                      );
+                    }}
                   </List>
                 );
               }
               return (
                 <List
                   class="flex-1"
+                  contentClass="px-2 pb-2"
                   each={annotatedPages()}
                   keyExtractor={(item) => `${item.file_name}:${item.file_page}`}
                   empty={
-                    <View class="p-8 items-center justify-center">
-                      <Text class="text-[13px] text-[#71717A]">暂无标注或笔记页</Text>
+                    <View class="px-5 py-12 items-center justify-center gap-1">
+                      <Text class="text-[12px] font-medium text-[#52525B] dark:text-[#A1A1AA]">
+                        暂无标注或笔记
+                      </Text>
+                      <Text class="text-[11px] text-[#71717A]">
+                        使用底部工具栏画笔标注或按 ⌘I 写笔记
+                      </Text>
                     </View>
                   }
                 >
-                  {(item) => (
-                    <View
-                      role="button"
-                      onPress={() => openPage(item().file_name, item().file_page)}
-                      class={
-                        selectedFile() === item().file_name && selectedPage() === item().file_page
-                          ? "px-4 py-3 border-b border-black/[0.05] dark:border-white/[0.05] bg-[#EFF6FF] dark:bg-[#1E293B]"
-                          : "px-4 py-3 border-b border-black/[0.05] dark:border-white/[0.05]"
-                      }
-                    >
-                      <View class="flex-row items-center justify-between gap-2">
-                        <Text class="flex-1 text-[13px] font-medium text-[#09090B] dark:text-[#FAFAFA]">
-                          {item().section_title || item().file_name}
+                  {(item) => {
+                    const isActive = () =>
+                      selectedFile() === item().file_name &&
+                      selectedPage() === item().file_page;
+                    return (
+                      <View
+                        role="button"
+                        onPress={() => openPage(item().file_name, item().file_page)}
+                        class={
+                          isActive()
+                            ? "px-2.5 py-2.5 mb-0.5 rounded-lg bg-[#2563EB]/[0.10] dark:bg-[#2563EB]/[0.20]"
+                            : "px-2.5 py-2.5 mb-0.5 rounded-lg hover:bg-black/[0.04] dark:hover:bg-white/[0.05]"
+                        }
+                      >
+                        <View class="flex-row items-center justify-between gap-2">
+                          <Text
+                            class="flex-1 min-w-0 text-[12px] font-medium text-[#09090B] dark:text-[#FAFAFA]"
+                            numberOfLines={1}
+                          >
+                            {item().section_title || item().file_name}
+                          </Text>
+                          <Text
+                            class="text-[11px] text-[#71717A] shrink-0"
+                            style={{ fontVariant: ["tabular-nums"] }}
+                          >
+                            {`P.${item().book_page}`}
+                          </Text>
+                        </View>
+                        <Text class="mt-1 text-[11px] text-[#71717A]" numberOfLines={1}>
+                          {`${item().ann_count} 条标注${item().note_preview ? " · " + item().note_preview : ""}`}
                         </Text>
-                        <Text class="text-[11px] text-[#71717A]">{`P.${item().book_page}`}</Text>
                       </View>
-                      <Text class="mt-1 text-[11px] text-[#71717A]">
-                        {`${item().ann_count} 条画布标注${item().note_preview ? " · " + item().note_preview : ""}`}
-                      </Text>
-                    </View>
-                  )}
+                    );
+                  }}
                 </List>
               );
             }}
+
+            {/* Quiet Sidebar Footer Status Strip */}
+            <View class="h-9 px-3.5 flex-row items-center justify-between border-t border-black/[0.06] dark:border-white/[0.06]">
+              <Text
+                class="text-[11px] text-[#71717A] dark:text-[#A1A1AA]"
+                style={{ fontVariant: ["tabular-nums"] }}
+              >
+                {() => {
+                  const s = stats();
+                  return s ? `${s.total_pages.toLocaleString()} 页 · ${s.total_sections} 节` : "连接中…";
+                }}
+              </Text>
+              <View
+                role="button"
+                tooltip={<Text class="text-[11px]">切换混合语义 / 纯全文检索</Text>}
+                onPress={() => toggleSearchMode()}
+                class={
+                  stats()?.semantic_ready && mode() === "hybrid"
+                    ? "px-2 py-0.5 rounded-md bg-[#2563EB]/[0.10] dark:bg-[#2563EB]/[0.22]"
+                    : "px-2 py-0.5 rounded-md bg-black/[0.05] dark:bg-white/[0.08]"
+                }
+              >
+                <Text
+                  class={
+                    stats()?.semantic_ready && mode() === "hybrid"
+                      ? "text-[10px] font-medium text-[#2563EB] dark:text-[#93C5FD]"
+                      : "text-[10px] text-[#71717A] dark:text-[#A1A1AA]"
+                  }
+                >
+                  {() =>
+                    stats()?.semantic_ready
+                      ? mode() === "hybrid"
+                        ? "混合语义"
+                        : "纯全文"
+                      : "FTS5"
+                  }
+                </Text>
+              </View>
+            </View>
           </View>
         ) : null
       }
 
-      {/* ================= CENTER WORKSPACE (Toolbar + MuPDF Chart + Native Canvas Annotations) ================= */}
-      <View class="flex-1 flex-col bg-[#F4F4F5] dark:bg-[#09090B]">
-        {/* Colinear Top Bar (h-12) */}
-        <View class="h-12 px-3 flex-row items-center justify-between border-b border-black/[0.08] dark:border-white/[0.08] bg-white dark:bg-[#111113]">
-          {/* Left: Sidebar Toggle + Section Title */}
-          <View class="flex-row items-center gap-2">
-            <View
-              role="button"
-              onPress={() => showSidebar.update((v) => !v)}
-              class="h-7 px-2 rounded-md items-center justify-center border border-black/[0.08] dark:border-white/[0.08]"
-            >
-              <Text class="text-[12px] text-[#52525B] dark:text-[#A1A1AA]">
-                {() => (showSidebar() ? "收起侧栏" : "展开侧栏")}
-              </Text>
-            </View>
-          </View>
-
-          {/* Center: PDF Annotation Tool Strip (PDF Expert / Apple Preview style) */}
-          <View class="flex-row items-center gap-2">
-            <View class="flex-row items-center p-0.5 rounded-lg bg-[#F4F4F5] dark:bg-[#18181B] border border-black/[0.06] dark:border-white/[0.06]">
-              {TOOLS.map((t) => (
+      {/* ================= CENTER CHART STAGE ================= */}
+      <View class="flex-1 min-w-0 flex-col overflow-hidden bg-[#F3F3F5] dark:bg-[#0A0A0C]">
+        {/* Colinear Airy Top Bar (h-12) — Zero Overflow, Draggable Titlebar */}
+        <View
+          class="h-12 pr-3 flex-row items-center justify-between gap-3 border-b border-black/[0.08] dark:border-white/[0.08] bg-white dark:bg-[#141417]"
+          style={{ paddingLeft: showSidebar() ? 14 : Math.max(14, titleBar().left + 8) }}
+          desktop={{ windowDrag: true }}
+        >
+          {/* Left: Expand sidebar (when collapsed) + Current Section Breadcrumb */}
+          <View class="flex-1 min-w-0 flex-row items-center gap-2.5">
+            {() =>
+              !showSidebar() ? (
                 <View
                   role="button"
-                  onPress={() => activeTool.set(t.id)}
-                  class={
-                    activeTool() === t.id
-                      ? "h-7 px-2.5 rounded-md items-center justify-center bg-white dark:bg-[#27272A]"
-                      : "h-7 px-2.5 rounded-md items-center justify-center"
-                  }
+                  tooltip={<Text class="text-[11px]">展开侧边栏 (⌘\)</Text>}
+                  onPress={() => showSidebar.set(true)}
+                  class="w-7 h-7 shrink-0 rounded-md items-center justify-center hover:bg-black/[0.05] dark:hover:bg-white/[0.08] active:scale-[0.96]"
                 >
+                  <VectorIcon name="sidebar" size={15} />
+                </View>
+              ) : null
+            }
+            <Text
+              class="flex-1 min-w-0 text-[13px] font-medium tracking-tight text-[#09090B] dark:text-[#FAFAFA]"
+              numberOfLines={1}
+            >
+              {() => pageInfo()?.section_title || "未选择图页"}
+            </Text>
+            {() => {
+              const info = pageInfo();
+              if (!info) return null;
+              return (
+                <View class="px-2 py-0.5 shrink-0 rounded-md bg-black/[0.04] dark:bg-white/[0.07]">
                   <Text
-                    class={
-                      activeTool() === t.id
-                        ? "text-[12px] font-medium text-[#09090B] dark:text-[#FAFAFA]"
-                        : "text-[12px] text-[#71717A] dark:text-[#A1A1AA]"
-                    }
+                    class="text-[11px] text-[#71717A] dark:text-[#A1A1AA]"
+                    style={{ fontVariant: ["tabular-nums"] }}
                   >
-                    {t.label}
+                    {`P.${info.book_page}`}
                   </Text>
                 </View>
-              ))}
-            </View>
-
-            {/* Ink Colors */}
-            <View class="flex-row items-center gap-1.5 px-1">
-              {INK_COLORS.map((c) => (
-                <View
-                  role="button"
-                  onPress={() => {
-                    activeColor.set(c.hex);
-                    if (activeTool() === "view") activeTool.set("pen");
-                  }}
-                  class={
-                    activeColor() === c.hex
-                      ? "w-5 h-5 rounded-full items-center justify-center border border-[#09090B] dark:border-[#FAFAFA]"
-                      : "w-5 h-5 rounded-full items-center justify-center"
-                  }
-                >
-                  <View class="w-3.5 h-3.5 rounded-full" style={{ backgroundColor: c.hex }} />
-                </View>
-              ))}
-            </View>
-
-            <View
-              role="button"
-              onPress={() => undoLastAnnotation()}
-              class="h-7 px-2 rounded-md items-center justify-center border border-black/[0.08] dark:border-white/[0.08]"
-            >
-              <Text class="text-[12px] text-[#52525B] dark:text-[#A1A1AA]">撤销</Text>
-            </View>
+              );
+            }}
           </View>
 
-          {/* Right: Bookmark + Inspector Toggle */}
-          <View class="flex-row items-center gap-2">
+          {/* Right: Clean Icon-Only Actions (Quick Search, Bookmark, Inspector) */}
+          <View class="flex-row items-center gap-1 shrink-0">
             <View
               role="button"
+              tooltip={<Text class="text-[11px]">快速检索 (⌘K)</Text>}
+              onPress={() => openPalette()}
+              class="h-7 px-2 rounded-md flex-row items-center gap-1.5 hover:bg-black/[0.05] dark:hover:bg-white/[0.08] active:scale-[0.97]"
+            >
+              <VectorIcon name="search" size={14} />
+              <Text class="text-[11px] text-[#71717A] dark:text-[#A1A1AA]">⌘K</Text>
+            </View>
+
+            <View
+              role="button"
+              tooltip={<Text class="text-[11px]">{bookmarked() ? "取消收藏 (⌘B)" : "收藏本页 (⌘B)"}</Text>}
               onPress={() => toggleBookmark()}
               class={
                 bookmarked()
-                  ? "h-7 px-2.5 rounded-md items-center justify-center bg-[#2563EB]"
-                  : "h-7 px-2.5 rounded-md items-center justify-center border border-black/[0.08] dark:border-white/[0.08]"
+                  ? "w-7 h-7 rounded-md items-center justify-center bg-[#2563EB]/[0.12] dark:bg-[#2563EB]/[0.25] active:scale-[0.96]"
+                  : "w-7 h-7 rounded-md items-center justify-center hover:bg-black/[0.05] dark:hover:bg-white/[0.08] active:scale-[0.96]"
               }
             >
-              <Text
-                class={
-                  bookmarked()
-                    ? "text-[12px] font-medium text-white"
-                    : "text-[12px] text-[#09090B] dark:text-[#FAFAFA]"
-                }
-              >
-                {() => (bookmarked() ? "已收藏" : "收藏")}
-              </Text>
+              <VectorIcon
+                name="bookmark"
+                size={15}
+                filled={bookmarked()}
+                color={bookmarked() ? "#2563EB" : undefined}
+              />
             </View>
+
             <View
               role="button"
+              tooltip={<Text class="text-[11px]">{showInspector() ? "隐藏检视面板 (⌘I)" : "显示检视面板 (⌘I)"}</Text>}
               onPress={() => showInspector.update((v) => !v)}
-              class="h-7 px-2.5 rounded-md items-center justify-center border border-black/[0.08] dark:border-white/[0.08]"
+              class={
+                showInspector()
+                  ? "w-7 h-7 rounded-md items-center justify-center bg-black/[0.08] dark:bg-white/[0.12] active:scale-[0.96]"
+                  : "w-7 h-7 rounded-md items-center justify-center hover:bg-black/[0.05] dark:hover:bg-white/[0.08] active:scale-[0.96]"
+              }
             >
-              <Text class="text-[12px] text-[#52525B] dark:text-[#A1A1AA]">
-                {() => (showInspector() ? "隐藏检视" : "检视")}
-              </Text>
+              <VectorIcon name="inspector" size={15} />
             </View>
           </View>
         </View>
 
-        {/* Main Chart Canvas Viewport */}
-        <View class="flex-1 relative">
+        {/* Chart Viewport + Floating Studio Dock */}
+        <View class="flex-1 min-w-0 relative overflow-hidden">
           <Scroll
             class="flex-1"
             minimumZoomScale={1}
             maximumZoomScale={3}
-            scrollEnabled={activeTool() === "view"}
+            scrollable={activeTool() === "view"}
           >
-            <View class="flex-1 p-5 items-center justify-center">
+            <View class="flex-1 px-6 pt-5 pb-20 items-center justify-center">
               {() => {
                 const f = selectedFile();
                 const p = selectedPage();
                 if (!f) {
                   return (
-                    <Text class="text-[13px] text-[#71717A]">
-                      选择左侧条目以渲染 K 线图并开始标注
-                    </Text>
+                    <View class="items-center gap-2">
+                      <Text class="text-[13px] font-medium text-[#52525B] dark:text-[#A1A1AA]">
+                        按 ⌘K 检索 K 线形态，或从左侧目录选择图页
+                      </Text>
+                    </View>
                   );
                 }
                 return (
                   <View
-                    class="w-full h-full relative rounded-xl overflow-hidden bg-white border border-black/[0.08] dark:border-white/[0.08]"
+                    class="w-full h-full relative rounded-xl overflow-hidden bg-white border border-black/[0.08] dark:border-white/[0.10]"
+                    style={{
+                      boxShadow: "0 2px 12px rgba(0,0,0,0.05), 0 1px 2px rgba(0,0,0,0.04)",
+                    }}
                     onLayout={(e) => {
                       if (e.bounds.width > 0 && e.bounds.height > 0) {
                         canvasSize.set({ width: e.bounds.width, height: e.bounds.height });
@@ -953,6 +1566,7 @@ function App() {
                     />
                     <Canvas
                       class="absolute inset-0 w-full h-full"
+                      style={{ cursor: activeTool() === "view" ? "default" : "crosshair" }}
                       draw={(cx, size) => {
                         const list = annotations();
                         for (let i = 0; i < list.length; i++) {
@@ -1019,155 +1633,591 @@ function App() {
             </View>
           </Scroll>
 
-          {/* Bottom Floating Page Navigation Capsule */}
-          <View class="absolute bottom-4 left-0 right-0 items-center justify-center">
-            <View class="flex-row items-center gap-3 px-3 h-9 rounded-full bg-white/95 dark:bg-[#18181B]/95 border border-black/[0.08] dark:border-white/[0.08]">
-              <View
-                role="button"
-                onPress={() => {
-                  const prev = pageInfo()?.prev;
-                  if (prev) openPage(prev.file_name, prev.file_page);
-                }}
-                class="px-2 py-1 rounded-md"
-              >
-                <Text class="text-[12px] font-medium text-[#09090B] dark:text-[#FAFAFA]">
-                  上一页
+          {/* Floating Bottom Studio Dock (Page Navigation + Annotation Tools) */}
+          <View
+            class="absolute bottom-4 left-0 right-0 items-center justify-center"
+            style={{ pointerEvents: "box-none" }}
+          >
+            <View
+              class="flex-row items-center gap-1.5 px-2 h-11 rounded-full bg-white/95 dark:bg-[#18181B]/95 border border-black/[0.09] dark:border-white/[0.10]"
+              style={{
+                backdropFilter: "blur(16px)",
+                boxShadow: "0 4px 20px rgba(0,0,0,0.08), 0 1px 3px rgba(0,0,0,0.06)",
+              }}
+            >
+              {/* Page Flipping Controls */}
+              <View class="flex-row items-center gap-0.5">
+                <View
+                  role="button"
+                  disabled={!pageInfo()?.prev}
+                  tooltip={<Text class="text-[11px]">上一页 (← / ↑ / K)</Text>}
+                  onPress={() => goPrevPage()}
+                  class="w-7 h-7 rounded-full items-center justify-center hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-30 active:scale-[0.94]"
+                >
+                  <VectorIcon name="chevronLeft" size={15} />
+                </View>
+
+                <Text
+                  class="px-1.5 text-[12px] font-medium text-[#09090B] dark:text-[#FAFAFA]"
+                  style={{ fontVariant: ["tabular-nums"] }}
+                >
+                  {() => {
+                    const info = pageInfo();
+                    return info ? `P.${info.book_page}` : "—";
+                  }}
                 </Text>
+
+                <View
+                  role="button"
+                  disabled={!pageInfo()?.next}
+                  tooltip={<Text class="text-[11px]">下一页 (→ / ↓ / J)</Text>}
+                  onPress={() => goNextPage()}
+                  class="w-7 h-7 rounded-full items-center justify-center hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-30 active:scale-[0.94]"
+                >
+                  <VectorIcon name="chevronRight" size={15} />
+                </View>
               </View>
-              <Text class="text-[12px] text-[#71717A] dark:text-[#A1A1AA]">
-                {() => {
-                  const info = pageInfo();
-                  return info
-                    ? `${info.section_title} · P.${info.book_page}`
-                    : "未选择页面";
-                }}
-              </Text>
-              <View
-                role="button"
-                onPress={() => {
-                  const next = pageInfo()?.next;
-                  if (next) openPage(next.file_name, next.file_page);
-                }}
-                class="px-2 py-1 rounded-md"
-              >
-                <Text class="text-[12px] font-medium text-[#09090B] dark:text-[#FAFAFA]">
-                  下一页
-                </Text>
+
+              {/* Hairline Divider */}
+              <View class="w-[1px] h-5 bg-black/[0.08] dark:bg-white/[0.10]" />
+
+              {/* Vector Annotation Tools */}
+              <View class="flex-row items-center gap-0.5">
+                {TOOLS.map((t) => {
+                  const active = () => activeTool() === t.id;
+                  return (
+                    <View
+                      role="button"
+                      tooltip={<Text class="text-[11px]">{`${t.label} (${t.keyHint})`}</Text>}
+                      onPress={() => activeTool.set(t.id)}
+                      class={
+                        active()
+                          ? "w-8 h-8 rounded-full items-center justify-center bg-[#09090B] dark:bg-[#FAFAFA] active:scale-[0.95]"
+                          : "w-8 h-8 rounded-full items-center justify-center hover:bg-black/[0.06] dark:hover:bg-white/[0.08] active:scale-[0.95]"
+                      }
+                    >
+                      <VectorIcon
+                        name={t.icon}
+                        size={15}
+                        color={
+                          active()
+                            ? colorScheme() === "dark"
+                              ? "#09090B"
+                              : "#FFFFFF"
+                            : undefined
+                        }
+                      />
+                    </View>
+                  );
+                })}
               </View>
+
+              {/* Contextual Ink Palette & Undo (shown when drawing or annotations exist) */}
+              {() =>
+                activeTool() !== "view" || annotations().length > 0 ? (
+                  <View class="flex-row items-center gap-1.5">
+                    <View class="w-[1px] h-5 bg-black/[0.08] dark:bg-white/[0.10]" />
+                    <View class="flex-row items-center gap-1 px-0.5">
+                      {INK_COLORS.map((c) => {
+                        const selected = () => activeColor() === c.hex;
+                        return (
+                          <View
+                            role="button"
+                            tooltip={<Text class="text-[11px]">{c.name}</Text>}
+                            onPress={() => {
+                              activeColor.set(c.hex);
+                              if (activeTool() === "view") activeTool.set("pen");
+                            }}
+                            class={
+                              selected()
+                                ? "w-5 h-5 rounded-full items-center justify-center border-[1.5px] border-[#09090B] dark:border-[#FAFAFA]"
+                                : "w-5 h-5 rounded-full items-center justify-center hover:scale-[1.12]"
+                            }
+                          >
+                            <View
+                              class="w-3 h-3 rounded-full"
+                              style={{ backgroundColor: c.hex }}
+                            />
+                          </View>
+                        );
+                      })}
+                    </View>
+
+                    <View
+                      role="button"
+                      disabled={annotations().length === 0}
+                      tooltip={<Text class="text-[11px]">撤销上一笔 (⌘Z)</Text>}
+                      onPress={() => undoLastAnnotation()}
+                      class="w-7 h-7 rounded-full items-center justify-center hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-30 active:scale-[0.94]"
+                    >
+                      <VectorIcon name="undo" size={14} />
+                    </View>
+                  </View>
+                ) : null
+              }
             </View>
           </View>
         </View>
       </View>
 
-      {/* ================= RIGHT INSPECTOR (Notes + Annotation List + Extracted Text) ================= */}
+      {/* ================= RIGHT INSPECTOR (Clean 3-Tab Segmented Panel) ================= */}
       {() =>
         showInspector() ? (
-          <View class="w-[296px] flex-col border-l border-black/[0.08] dark:border-white/[0.08] bg-white dark:bg-[#111113]">
+          <View class="w-[300px] shrink-0 flex-col overflow-hidden border-l border-black/[0.08] dark:border-white/[0.08] bg-white dark:bg-[#141417]">
             {/* Colinear Top Bar (h-12) */}
-            <View class="h-12 px-4 flex-row items-center justify-between border-b border-black/[0.08] dark:border-white/[0.08]">
-              <Text class="text-[13px] font-semibold text-[#09090B] dark:text-[#FAFAFA]">
-                页面检视
-              </Text>
-              <Text class="text-[11px] text-[#71717A] dark:text-[#A1A1AA]">
-                {() => {
-                  const info = pageInfo();
-                  return info ? `原书 P.${info.book_page} · ${info.file_page}p` : "";
-                }}
-              </Text>
+            <View
+              class="h-12 px-4 flex-row items-center justify-between border-b border-black/[0.08] dark:border-white/[0.08]"
+              desktop={{ windowDrag: true }}
+            >
+              <View class="flex-row items-center gap-2 min-w-0">
+                <Text class="text-[13px] font-semibold tracking-tight text-[#09090B] dark:text-[#FAFAFA]">
+                  检视
+                </Text>
+                <Text
+                  class="text-[11px] text-[#71717A] dark:text-[#A1A1AA]"
+                  style={{ fontVariant: ["tabular-nums"] }}
+                >
+                  {() => {
+                    const info = pageInfo();
+                    return info ? `P.${info.book_page} · ${info.file_page}p` : "";
+                  }}
+                </Text>
+              </View>
+              <View
+                role="button"
+                tooltip={<Text class="text-[11px]">关闭检视 (⌘I)</Text>}
+                onPress={() => showInspector.set(false)}
+                class="w-6 h-6 rounded-md items-center justify-center hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+              >
+                <VectorIcon name="x" size={13} color="#71717A" />
+              </View>
             </View>
 
-            {/* Personal Study Notes */}
-            <View class="p-4 gap-2 border-b border-black/[0.06] dark:border-white/[0.06]">
-              <View class="flex-row items-center justify-between">
-                <Text class="text-[12px] font-medium text-[#09090B] dark:text-[#FAFAFA]">
-                  本页个人笔记
-                </Text>
-                <View class="flex-row items-center gap-2">
-                  {() =>
-                    noteSavedHint() ? (
-                      <Text class="text-[11px] text-[#2563EB]">{noteSavedHint()}</Text>
-                    ) : null
-                  }
+            {/* 3-Tab Segmented Switcher (笔记 | 标注 | 图注) */}
+            <View class="px-4 pt-3 pb-2">
+              <View class="flex-row p-0.5 rounded-lg bg-black/[0.05] dark:bg-white/[0.06]">
+                {(
+                  [
+                    { id: "note", label: "笔记" },
+                    { id: "annotations", label: `标注 (${annotations().length})` },
+                    { id: "text", label: "图注" },
+                  ] as { id: InspectorTab; label: string }[]
+                ).map((tab) => (
                   <View
                     role="button"
-                    onPress={() => saveNote()}
-                    class="px-2 py-0.5 rounded bg-[#09090B] dark:bg-[#FAFAFA]"
+                    onPress={() => inspectorTab.set(tab.id)}
+                    class={
+                      inspectorTab() === tab.id
+                        ? "flex-1 h-7 rounded-[6px] items-center justify-center bg-white dark:bg-[#27272A]"
+                        : "flex-1 h-7 rounded-[6px] items-center justify-center hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
+                    }
+                    style={
+                      inspectorTab() === tab.id
+                        ? { boxShadow: "0 1px 2px rgba(0,0,0,0.06)" }
+                        : undefined
+                    }
                   >
-                    <Text class="text-[11px] font-medium text-white dark:text-[#09090B]">
-                      保存
+                    <Text
+                      class={
+                        inspectorTab() === tab.id
+                          ? "text-[12px] font-medium text-[#09090B] dark:text-[#FAFAFA]"
+                          : "text-[12px] text-[#71717A] dark:text-[#A1A1AA]"
+                      }
+                      style={{ fontVariant: ["tabular-nums"] }}
+                    >
+                      {tab.label}
                     </Text>
                   </View>
-                </View>
+                ))}
               </View>
-              <Input
-                multiline
-                class="h-24 p-2.5 rounded-lg bg-[#FAFAFA] dark:bg-[#18181B] border border-black/[0.08] dark:border-white/[0.08] text-[12px] leading-relaxed text-[#09090B] dark:text-[#FAFAFA]"
-                placeholder="记录这张图的关键信号K、止损位或复盘心得..."
-                value={noteDraft()}
-                onChange={(e) => noteDraft.set(e.value)}
-              />
             </View>
 
-            {/* Page Annotations List */}
-            <View class="p-4 gap-2 border-b border-black/[0.06] dark:border-white/[0.06]">
-              <View class="flex-row items-center justify-between">
-                <Text class="text-[12px] font-medium text-[#09090B] dark:text-[#FAFAFA]">
-                  {() => `画布标注 (${annotations().length})`}
-                </Text>
-                {() =>
-                  annotations().length > 0 ? (
-                    <View role="button" onPress={() => clearPageAnnotations()}>
-                      <Text class="text-[11px] text-[#DC2626]">清空本页</Text>
-                    </View>
-                  ) : null
-                }
-              </View>
+            {/* Full-Height Active Inspector Tab Content */}
+            {() => {
+              const tab = inspectorTab();
 
-              {() =>
-                annotations().length === 0 ? (
-                  <Text class="text-[11px] text-[#71717A]">
-                    在顶部切换画笔 / 高亮 / 框选 / 箭头 / 趋势线，直接在 K 线图上标注
-                  </Text>
-                ) : (
-                  <Scroll class="max-h-36">
-                    <View class="gap-1.5">
-                      {annotations().map((ann, idx) => (
-                        <View class="flex-row items-center justify-between py-1.5 px-2 rounded-md bg-[#FAFAFA] dark:bg-[#18181B]">
-                          <View class="flex-row items-center gap-2">
-                            <View
-                              class="w-2.5 h-2.5 rounded-full"
-                              style={{ backgroundColor: ann.color }}
-                            />
-                            <Text class="text-[12px] text-[#09090B] dark:text-[#FAFAFA]">
-                              {`#${idx + 1} ${TOOL_LABELS[ann.tool]}`}
-                            </Text>
-                          </View>
-                          <View role="button" onPress={() => deleteAnnotationById(ann.id)}>
-                            <Text class="text-[11px] text-[#71717A]">删除</Text>
-                          </View>
+              if (tab === "note") {
+                return (
+                  <View class="flex-1 flex-col px-4 pt-2 pb-4 gap-3 min-w-0">
+                    <View class="flex-row items-center justify-between">
+                      <Text class="text-[11px] text-[#71717A] dark:text-[#A1A1AA]">
+                        {() => {
+                          if (noteSavedHint()) return noteSavedHint()!;
+                          if (noteDirty()) return "未保存 · 按 ⌘S 保存";
+                          return "本页复盘笔记";
+                        }}
+                      </Text>
+                      <View
+                        role="button"
+                        onPress={() => saveNote()}
+                        class={
+                          noteDirty()
+                            ? "h-6 px-2.5 rounded-md items-center justify-center bg-[#2563EB] active:scale-[0.97]"
+                            : "h-6 px-2.5 rounded-md items-center justify-center bg-black/[0.06] dark:bg-white/[0.08] active:scale-[0.97]"
+                        }
+                      >
+                        <Text
+                          class={
+                            noteDirty()
+                              ? "text-[11px] font-medium text-white"
+                              : "text-[11px] font-medium text-[#52525B] dark:text-[#A1A1AA]"
+                          }
+                        >
+                          保存
+                        </Text>
+                      </View>
+                    </View>
+
+                    <Input
+                      multiline
+                      class="flex-1 p-3 rounded-xl bg-[#FAFAFA] dark:bg-[#18181B] border border-black/[0.08] dark:border-white/[0.08] text-[13px] leading-relaxed text-[#09090B] dark:text-[#FAFAFA]"
+                      placeholder="记录关键信号 K、入场逻辑、止损与盈亏比…"
+                      value={noteDraft()}
+                      onChange={(e) => {
+                        noteDraft.set(e.value);
+                        noteDirty.set(true);
+                      }}
+                      onBlur={() => {
+                        if (noteDirty()) saveNote();
+                      }}
+                    />
+
+                    {() => {
+                      const info = pageInfo();
+                      if (!info) return null;
+                      return (
+                        <View class="pt-1 gap-0.5">
+                          <Text
+                            class="text-[11px] text-[#71717A] dark:text-[#A1A1AA]"
+                            numberOfLines={1}
+                          >
+                            {info.file_name}
+                          </Text>
                         </View>
-                      ))}
+                      );
+                    }}
+                  </View>
+                );
+              }
+
+              if (tab === "annotations") {
+                return (
+                  <View class="flex-1 flex-col px-4 pt-2 pb-4 gap-3 min-w-0">
+                    <View class="flex-row items-center justify-between">
+                      <Text
+                        class="text-[11px] text-[#71717A] dark:text-[#A1A1AA]"
+                        style={{ fontVariant: ["tabular-nums"] }}
+                      >
+                        {`共 ${annotations().length} 条画布标注`}
+                      </Text>
+                      {() =>
+                        annotations().length > 0 ? (
+                          <View
+                            role="button"
+                            onPress={() => clearPageAnnotations()}
+                            class="px-2 py-0.5 rounded-md hover:bg-[#DC2626]/[0.08]"
+                          >
+                            <Text class="text-[11px] text-[#DC2626]">清空本页</Text>
+                          </View>
+                        ) : null
+                      }
+                    </View>
+
+                    {() =>
+                      annotations().length === 0 ? (
+                        <View class="flex-1 items-center justify-center px-4 gap-1.5">
+                          <Text class="text-[12px] font-medium text-[#52525B] dark:text-[#A1A1AA]">
+                            本页暂无画布标注
+                          </Text>
+                          <Text class="text-[11px] text-[#71717A] text-center leading-relaxed">
+                            点击底部工具栏或按数字键 2–6 切换画笔、高亮、框选、箭头与趋势线
+                          </Text>
+                        </View>
+                      ) : (
+                        <Scroll class="flex-1">
+                          <View class="gap-1.5">
+                            {annotations().map((ann, idx) => (
+                              <View class="flex-row items-center justify-between px-3 py-2 rounded-lg bg-[#FAFAFA] dark:bg-[#18181B] border border-black/[0.05] dark:border-white/[0.06]">
+                                <View class="flex-row items-center gap-2.5 min-w-0">
+                                  <View
+                                    class="w-2.5 h-2.5 rounded-full shrink-0"
+                                    style={{ backgroundColor: ann.color }}
+                                  />
+                                  <Text
+                                    class="text-[12px] text-[#09090B] dark:text-[#FAFAFA]"
+                                    style={{ fontVariant: ["tabular-nums"] }}
+                                  >
+                                    {`#${idx + 1}  ${TOOL_LABELS[ann.tool]}`}
+                                  </Text>
+                                </View>
+                                <View
+                                  role="button"
+                                  tooltip={<Text class="text-[11px]">删除标注</Text>}
+                                  onPress={() => deleteAnnotationById(ann.id)}
+                                  class="w-6 h-6 rounded-md items-center justify-center hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
+                                >
+                                  <VectorIcon name="trash" size={13} color="#71717A" />
+                                </View>
+                              </View>
+                            ))}
+                          </View>
+                        </Scroll>
+                      )
+                    }
+                  </View>
+                );
+              }
+
+              // Extracted PDF Caption Text tab
+              return (
+                <View class="flex-1 flex-col px-4 pt-2 pb-4 gap-3 min-w-0">
+                  <View class="flex-row items-center justify-between">
+                    <Text class="text-[11px] text-[#71717A] dark:text-[#A1A1AA]">
+                      原图提取文本层
+                    </Text>
+                    <View
+                      role="button"
+                      onPress={() => copyRawText()}
+                      class="h-6 px-2 rounded-md flex-row items-center gap-1 bg-black/[0.05] dark:bg-white/[0.08] hover:bg-black/[0.09] dark:hover:bg-white/[0.12] active:scale-[0.97]"
+                    >
+                      <VectorIcon
+                        name={copiedHint() ? "check" : "copy"}
+                        size={12}
+                        color={copiedHint() ? "#16A34A" : "#71717A"}
+                      />
+                      <Text
+                        class={
+                          copiedHint()
+                            ? "text-[11px] font-medium text-[#16A34A]"
+                            : "text-[11px] text-[#52525B] dark:text-[#A1A1AA]"
+                        }
+                      >
+                        {copiedHint() ? "已复制" : "复制"}
+                      </Text>
+                    </View>
+                  </View>
+
+                  <Scroll class="flex-1">
+                    <View selectable class="p-3 rounded-xl bg-[#FAFAFA] dark:bg-[#18181B] border border-black/[0.06] dark:border-white/[0.06]">
+                      <Text class="text-[12px] leading-relaxed text-[#3F3F46] dark:text-[#D4D4D8]">
+                        {() => pageInfo()?.raw_text || "当前页无提取文本"}
+                      </Text>
                     </View>
                   </Scroll>
-                )
-              }
-            </View>
-
-            {/* Extracted PDF Text Layer */}
-            <View class="flex-1 p-4 gap-2">
-              <Text class="text-[12px] font-medium text-[#09090B] dark:text-[#FAFAFA]">
-                原图提取图注
-              </Text>
-              <Scroll class="flex-1">
-                <Text class="text-[12px] leading-relaxed text-[#52525B] dark:text-[#A1A1AA]">
-                  {() => pageInfo()?.raw_text || "当前页无提取文本"}
-                </Text>
-              </Scroll>
-            </View>
+                </View>
+              );
+            }}
           </View>
         ) : null
       }
+
+      {/* ================= FLOATING ⌘K COMMAND SEARCH PALETTE ================= */}
+      {() =>
+        paletteOpen() ? (
+          <Overlay
+            class="inset-0 items-center bg-black/25 dark:bg-black/50"
+            style={{ paddingTop: 76 }}
+            onPressOutside={() => paletteOpen.set(false)}
+            onCancel={() => paletteOpen.set(false)}
+          >
+            <View
+              class="w-[580px] max-w-[90%] rounded-2xl overflow-hidden bg-white dark:bg-[#18181B] border border-black/[0.10] dark:border-white/[0.12]"
+              style={{
+                boxShadow: "0 20px 60px rgba(0,0,0,0.22), 0 2px 8px rgba(0,0,0,0.08)",
+              }}
+            >
+              {/* Search Header */}
+              <View class="h-13 px-4 flex-row items-center gap-3 border-b border-black/[0.08] dark:border-white/[0.08]">
+                <VectorIcon name="search" size={16} color="#71717A" />
+                <Input
+                  ref={(r) => {
+                    paletteInputRef = r;
+                  }}
+                  autoFocus
+                  class="flex-1 min-w-0 h-12 text-[14px] text-[#09090B] dark:text-[#FAFAFA] bg-transparent"
+                  placeholder="快速检索 K 线形态、Al Brooks 术语或白话描述…"
+                  value={paletteQuery()}
+                  submitBehavior="submit"
+                  onChange={(e) => schedulePaletteSearch(e.value)}
+                  onSubmit={() => {
+                    const list = paletteResults();
+                    if (list.length > 0) {
+                      const target = list[Math.min(paletteIndex(), list.length - 1)];
+                      selectPaletteResult(target);
+                    } else if (paletteQuery().trim()) {
+                      runPaletteSearch(paletteQuery(), mode());
+                    }
+                  }}
+                />
+                <View
+                  role="button"
+                  onPress={() => toggleSearchMode()}
+                  class={
+                    stats()?.semantic_ready && mode() === "hybrid"
+                      ? "px-2 py-0.5 rounded-md bg-[#2563EB]/[0.10] dark:bg-[#2563EB]/[0.24]"
+                      : "px-2 py-0.5 rounded-md bg-black/[0.05] dark:bg-white/[0.08]"
+                  }
+                >
+                  <Text
+                    class={
+                      stats()?.semantic_ready && mode() === "hybrid"
+                        ? "text-[11px] font-medium text-[#2563EB] dark:text-[#93C5FD]"
+                        : "text-[11px] text-[#71717A] dark:text-[#A1A1AA]"
+                    }
+                  >
+                    {() =>
+                      stats()?.semantic_ready
+                        ? mode() === "hybrid"
+                          ? "混合语义"
+                          : "纯全文"
+                        : "FTS5"
+                    }
+                  </Text>
+                </View>
+                <View class="px-1.5 py-0.5 rounded bg-black/[0.05] dark:bg-white/[0.08]">
+                  <Text class="text-[10px] text-[#71717A]">ESC</Text>
+                </View>
+              </View>
+
+              {/* Results or Quick Suggestions */}
+              {() => {
+                const q = paletteQuery().trim();
+                const list = paletteResults();
+                if (!q) {
+                  return (
+                    <View class="p-4 gap-3">
+                      <Text class="text-[11px] font-medium text-[#71717A]">常用价格行为检索</Text>
+                      <View class="flex-row flex-wrap gap-2">
+                        {QUICK_TERMS.map((term) => (
+                          <View
+                            role="button"
+                            onPress={() => {
+                              paletteQuery.set(term);
+                              runPaletteSearch(term, mode());
+                            }}
+                            class="px-3 py-1.5 rounded-lg bg-[#F4F4F5] dark:bg-[#27272A] hover:bg-[#E4E4E7] dark:hover:bg-[#3F3F46]"
+                          >
+                            <Text class="text-[12px] text-[#09090B] dark:text-[#FAFAFA]">
+                              {term}
+                            </Text>
+                          </View>
+                        ))}
+                      </View>
+                    </View>
+                  );
+                }
+
+                if (paletteLoading()) {
+                  return (
+                    <View class="py-10 items-center justify-center">
+                      <Text class="text-[12px] text-[#71717A]">正在检索 8,659 页图表…</Text>
+                    </View>
+                  );
+                }
+
+                if (list.length === 0) {
+                  return (
+                    <View class="py-10 items-center justify-center gap-1">
+                      <Text class="text-[13px] font-medium text-[#52525B] dark:text-[#A1A1AA]">
+                        未找到与 “{q}” 相关的图页
+                      </Text>
+                      <Text class="text-[11px] text-[#71717A]">
+                        可尝试更短的关键词或切换语义模式
+                      </Text>
+                    </View>
+                  );
+                }
+
+                return (
+                  <Scroll class="max-h-[360px]">
+                    <View class="p-2 gap-0.5">
+                      {list.map((item, idx) => {
+                        const highlighted = () => paletteIndex() === idx;
+                        return (
+                          <View
+                            role="button"
+                            onPress={() => selectPaletteResult(item)}
+                            class={
+                              highlighted()
+                                ? "px-3 py-2.5 rounded-xl bg-[#2563EB]/[0.10] dark:bg-[#2563EB]/[0.22]"
+                                : "px-3 py-2.5 rounded-xl hover:bg-black/[0.04] dark:hover:bg-white/[0.05]"
+                            }
+                          >
+                            <View class="flex-row items-center justify-between gap-3">
+                              <Text
+                                class={
+                                  highlighted()
+                                    ? "flex-1 min-w-0 text-[13px] font-medium text-[#1D4ED8] dark:text-[#93C5FD]"
+                                    : "flex-1 min-w-0 text-[13px] font-medium text-[#09090B] dark:text-[#FAFAFA]"
+                                }
+                                numberOfLines={1}
+                              >
+                                {item.section_title}
+                              </Text>
+                              <View class="flex-row items-center gap-1.5 shrink-0">
+                                <MatchBadge
+                                  matchType={item.match_type}
+                                  semanticScore={item.semantic_score}
+                                />
+                                <Text
+                                  class="text-[11px] text-[#71717A]"
+                                  style={{ fontVariant: ["tabular-nums"] }}
+                                >
+                                  {`P.${item.book_page}`}
+                                </Text>
+                              </View>
+                            </View>
+                            <Text
+                              class="mt-0.5 text-[11px] text-[#71717A] dark:text-[#A1A1AA]"
+                              numberOfLines={1}
+                            >
+                              {item.snippet}
+                            </Text>
+                          </View>
+                        );
+                      })}
+                    </View>
+                  </Scroll>
+                );
+              }}
+
+              {/* Subtle Shortcut Footer */}
+              <View class="h-9 px-4 flex-row items-center justify-between border-t border-black/[0.06] dark:border-white/[0.06] bg-[#FAFAFA] dark:bg-[#111113]">
+                <Text class="text-[11px] text-[#71717A]">
+                  ↑↓ 选择 · ↵ 跳转 · ESC 关闭
+                </Text>
+                <Text
+                  class="text-[11px] text-[#71717A]"
+                  style={{ fontVariant: ["tabular-nums"] }}
+                >
+                  {() =>
+                    paletteQuery().trim().length > 0 && !paletteLoading()
+                      ? `${paletteResults().length} 条命中 · ${paletteSemanticUsed() ? "混合语义" : "纯字面"} · ${paletteElapsedMs()} ms`
+                      : "←→ / ↑↓ 翻页 · ⌘B 收藏 · ⌘I 检视"
+                  }
+                </Text>
+              </View>
+            </View>
+          </Overlay>
+        ) : null
+      }
     </View>
+  );
+}
+
+function App() {
+  return (
+    <Window
+      id="main"
+      title="BPA 图表百科"
+      defaultSize={{ width: 1380, height: 860 }}
+      minSize={{ width: 960, height: 640 }}
+      defaultPosition="center"
+      restoreBounds
+      titleBar={{ style: "hidden", height: 48 }}
+    >
+      <MainWorkspace />
+    </Window>
   );
 }
 

@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import select
+import signal
 import sqlite3
 import subprocess
 import threading
@@ -368,10 +371,17 @@ class OptionalVectorEngine:
                 raw = np.fromfile(str(VECTORS_PATH), dtype=np.float16)
                 self._vectors = raw.reshape(rows, dims).astype(np.float32)
             if self._model is None:
+                os.environ.setdefault("HF_HUB_OFFLINE", "1")
+                os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
                 from sentence_transformers import SentenceTransformer
 
                 model_name = self._meta.get("model", "google/embeddinggemma-2")
-                self._model = SentenceTransformer(model_name, trust_remote_code=True)
+                try:
+                    self._model = SentenceTransformer(
+                        model_name, trust_remote_code=True, local_files_only=True
+                    )
+                except Exception:
+                    self._model = SentenceTransformer(model_name, trust_remote_code=True)
             return True
 
     def search(self, query: str, top_k: int = 50) -> list[tuple[int, float]]:
@@ -391,8 +401,10 @@ class OptionalVectorEngine:
             k = min(top_k, len(scores))
             idx = np.argpartition(-scores, k - 1)[:k]
             idx = idx[np.argsort(-scores[idx])]
+            self._last_error = None
             return [(int(i), float(scores[i])) for i in idx]
-        except Exception:
+        except Exception as exc:
+            self._last_error = str(exc)
             return []
 
 
@@ -406,8 +418,14 @@ class SearchEngine:
         self.user_store = UserDataStore(USER_DB_PATH)
         conn = self._conn()
         row = conn.execute("SELECT value FROM meta WHERE key = 'pdf_dir'").fetchone()
-        self.pdf_dir = Path(row[0]) if row else ROOT_DIR.parent
         conn.close()
+        env_pdf_dir = os.environ.get("BPA_PDF_DIR", "").strip()
+        if env_pdf_dir and Path(env_pdf_dir).exists():
+            self.pdf_dir = Path(env_pdf_dir)
+        elif row and Path(row[0]).exists():
+            self.pdf_dir = Path(row[0])
+        else:
+            self.pdf_dir = ROOT_DIR.parent
 
     def _conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
@@ -540,15 +558,28 @@ class SearchEngine:
         t0 = time.perf_counter()
         q = query.strip()
         if not q:
-            return {"query": "", "mode": mode, "elapsed_ms": 0, "total": 0, "results": []}
+            return {
+                "query": "",
+                "mode": mode,
+                "semantic_used": False,
+                "elapsed_ms": 0,
+                "total": 0,
+                "results": [],
+            }
 
         terms = [t for t in re.split(r"\s+", q) if t]
         conn = self._conn()
         fts_hits = self._fts_search(conn, terms, limit=max(limit * 2, 60))
+        fts_set = {pid for pid, _ in fts_hits}
 
         use_semantic = mode == "hybrid" and self.vector_engine.available
+        vec_hits: list[tuple[int, float]] = []
+        vec_map: dict[int, float] = {}
         if use_semantic:
             vec_hits = self.vector_engine.search(q, top_k=max(limit * 2, 60))
+            vec_map = {pid: score for pid, score in vec_hits}
+
+        if use_semantic and vec_hits:
             rrf: dict[int, float] = {}
             k_const = 60.0
             for rank, (pid, _) in enumerate(fts_hits, start=1):
@@ -558,10 +589,12 @@ class SearchEngine:
             ranked_ids = [pid for pid, _ in sorted(rrf.items(), key=lambda x: -x[1])[:limit]]
             score_map = rrf
             actual_mode = "hybrid"
+            semantic_used = True
         else:
             ranked_ids = [pid for pid, _ in fts_hits[:limit]]
             score_map = dict(fts_hits)
             actual_mode = "fts"
+            semantic_used = False
 
         results = []
         if ranked_ids:
@@ -579,6 +612,14 @@ class SearchEngine:
                 r = row_map.get(pid)
                 if not r:
                     continue
+                in_fts = pid in fts_set
+                in_vec = pid in vec_map
+                if in_fts and in_vec:
+                    match_type = "both"
+                elif in_vec:
+                    match_type = "semantic"
+                else:
+                    match_type = "fts"
                 results.append(
                     {
                         "id": pid,
@@ -588,6 +629,8 @@ class SearchEngine:
                         "section_title": r["section_title"],
                         "snippet": self._make_snippet(r["raw_text"], terms),
                         "score": round(float(score_map.get(pid, 0.0)), 4),
+                        "match_type": match_type,
+                        "semantic_score": round(float(vec_map[pid]), 3) if in_vec else None,
                     }
                 )
         conn.close()
@@ -595,6 +638,8 @@ class SearchEngine:
         return {
             "query": q,
             "mode": actual_mode,
+            "semantic_used": semantic_used,
+            "semantic_error": getattr(self.vector_engine, "_last_error", None) if (use_semantic and not semantic_used) else None,
             "elapsed_ms": elapsed_ms,
             "total": len(results),
             "results": results,
@@ -773,6 +818,9 @@ def make_handler(engine: SearchEngine):
                         body.get("content", ""),
                     )
                     self._send_json({"ok": True})
+                elif parsed.path == "/api/shutdown":
+                    self._send_json({"ok": True})
+                    threading.Thread(target=self.server.shutdown, daemon=True).start()
                 else:
                     self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
             except Exception as exc:
@@ -781,15 +829,51 @@ def make_handler(engine: SearchEngine):
     return Handler
 
 
+def _start_parent_watchdog(parent_pid: int, server: ThreadingHTTPServer) -> None:
+    """Exit server automatically when the parent GUI process quits (Cmd+Q or crash)."""
+    if parent_pid <= 1:
+        return
+
+    def _watch() -> None:
+        try:
+            if hasattr(select, "kqueue") and hasattr(select, "KQ_FILTER_PROC"):
+                kq = select.kqueue()
+                ev = select.kevent(
+                    parent_pid,
+                    filter=select.KQ_FILTER_PROC,
+                    flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                    fflags=select.KQ_NOTE_EXIT,
+                )
+                kq.control([ev], 1)
+            else:
+                while True:
+                    os.kill(parent_pid, 0)
+                    time.sleep(0.5)
+        except (OSError, ProcessLookupError):
+            pass
+        finally:
+            try:
+                server.shutdown()
+            except Exception:
+                pass
+            os._exit(0)
+
+    threading.Thread(target=_watch, daemon=True).start()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="BPA Chart Encyclopedia local search & annotation server")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--parent-pid", type=int, default=0, help="Exit automatically when this PID exits")
     args = parser.parse_args()
 
     engine = SearchEngine(DB_PATH)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(engine))
-    print(f"BPA Server listening on http://{args.host}:{args.port} (MuPDF: {MUTOOL_BIN})")
+    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
+    if args.parent_pid > 1:
+        _start_parent_watchdog(args.parent_pid, server)
+    print(f"BPA Server listening on http://{args.host}:{args.port} (MuPDF: {MUTOOL_BIN})", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

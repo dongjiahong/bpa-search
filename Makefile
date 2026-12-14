@@ -66,7 +66,7 @@ server: ## 启动本地 Python 检索、MuPDF 渲染与标注后端
 ui: ## 运行 NSH macOS 原生窗口（热重载开发模式）
 	$(NSH) run $(UI_DIR) --target macos
 
-build: ## 编译字节码并打包 macOS .app 到 dist/（自动注入 AppIcon.icns）
+build: ## 编译字节码并打包 macOS .app 到 dist/（内置后端自动启停与图标）
 	@mkdir -p "$(DIST_DIR)"
 	$(NSH) build $(UI_DIR) --release
 	$(NSH) package $(UI_DIR) \
@@ -76,10 +76,21 @@ build: ## 编译字节码并打包 macOS .app 到 dist/（自动注入 AppIcon.i
 		--build "$(CURRENT_BLD)" \
 		-o "$(DIST_DIR)"
 	@APP_PATH="$$(find "$(DIST_DIR)" -maxdepth 2 -name '*.app' -print -quit)"; \
-	if [ -n "$(ICON_FILE)" ] && [ -n "$$APP_PATH" ]; then \
-		$(PYTHON) scripts/make_icns.py "$(ICON_FILE)" "$$APP_PATH/Contents/Resources/AppIcon.icns"; \
-		/usr/libexec/PlistBuddy -c "Delete :CFBundleIconFile" "$$APP_PATH/Contents/Info.plist" 2>/dev/null || true; \
-		/usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string AppIcon" "$$APP_PATH/Contents/Info.plist"; \
+	if [ -n "$$APP_PATH" ]; then \
+		EXEC_NAME="$$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$$APP_PATH/Contents/Info.plist")"; \
+		EXEC_PATH="$$APP_PATH/Contents/MacOS/$$EXEC_NAME"; \
+		PY_PATH="$$(command -v $(PYTHON) || echo /usr/bin/python3)"; \
+		mv "$$EXEC_PATH" "$$APP_PATH/Contents/MacOS/BPA-bin"; \
+		clang -O2 -arch $(ARCH) \
+			-DDEFAULT_PROJECT_DIR="\"$(CURDIR)\"" \
+			-DDEFAULT_PYTHON="\"$$PY_PATH\"" \
+			scripts/launcher.c -o "$$EXEC_PATH"; \
+		chmod +x "$$EXEC_PATH"; \
+		if [ -n "$(ICON_FILE)" ]; then \
+			$(PYTHON) scripts/make_icns.py "$(ICON_FILE)" "$$APP_PATH/Contents/Resources/AppIcon.icns"; \
+			/usr/libexec/PlistBuddy -c "Delete :CFBundleIconFile" "$$APP_PATH/Contents/Info.plist" 2>/dev/null || true; \
+			/usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string AppIcon" "$$APP_PATH/Contents/Info.plist"; \
+		fi; \
 		codesign --force --deep --sign - "$$APP_PATH" >/dev/null 2>&1 || true; \
 	fi
 	@echo "✓ 构建完成: $(DIST_DIR)/"
