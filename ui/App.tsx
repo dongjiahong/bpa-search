@@ -16,13 +16,13 @@ import {
   View,
   windowSize,
 } from "nsh";
-import type { InputRef } from "nsh";
+import type { CanvasRenderingContext2D, InputRef, ScrollRef } from "nsh";
 import { Input } from "nsh/base";
 import { Menu, titleBar, Window } from "nsh/desktop";
 
 const API_BASE = "http://localhost:8765";
 
-type ToolKind = "view" | "pen" | "highlighter" | "rect" | "arrow" | "line";
+type ToolKind = "view" | "pen" | "highlighter" | "rect" | "arrow" | "line" | "text";
 type LeftTab = "search" | "sections" | "bookmarks" | "annotated";
 type InspectorTab = "note" | "annotations" | "text";
 type ThemePref = "light" | "dark" | "system";
@@ -33,6 +33,8 @@ interface SearchResult {
   file_page: number;
   book_page: number;
   section_title: string;
+  page_title?: string;
+  is_cover?: boolean;
   snippet: string;
   score: number;
   match_type?: "both" | "semantic" | "fts";
@@ -72,6 +74,10 @@ interface AnnotationPayload {
   y1?: number;
   x2?: number;
   y2?: number;
+  x?: number;
+  y?: number;
+  text?: string;
+  font_size?: number;
 }
 
 interface AnnotationItem {
@@ -162,6 +168,9 @@ type IconName =
   | "rect"
   | "arrow"
   | "line"
+  | "type"
+  | "minus"
+  | "plus"
   | "undo"
   | "chevronLeft"
   | "chevronRight"
@@ -230,6 +239,18 @@ const ICON_PATHS: Record<IconName, string[]> = {
     "M4 19L20 5",
     "M4 19a1.5 1.5 0 1 0 0.01 0",
     "M20 5a1.5 1.5 0 1 0 0.01 0",
+  ],
+  type: [
+    "M4 7V4h16v3",
+    "M9 20h6",
+    "M12 4v16",
+  ],
+  minus: [
+    "M5 12h14",
+  ],
+  plus: [
+    "M12 5v14",
+    "M5 12h14",
   ],
   undo: [
     "M3 7v6h6",
@@ -339,7 +360,10 @@ const TOOLS: { id: ToolKind; label: string; icon: IconName; keyHint: string }[] 
   { id: "rect", label: "框选", icon: "rect", keyHint: "4" },
   { id: "arrow", label: "箭头", icon: "arrow", keyHint: "5" },
   { id: "line", label: "趋势线", icon: "line", keyHint: "6" },
+  { id: "text", label: "文字", icon: "type", keyHint: "7" },
 ];
+
+const ZOOM_STEPS = [1, 1.25, 1.5, 2, 2.5, 3, 4];
 
 const INK_COLORS = [
   { hex: "#DC2626", name: "朱红" },
@@ -355,6 +379,7 @@ const TOOL_LABELS: Record<ToolKind, string> = {
   rect: "矩形框",
   arrow: "箭头",
   line: "趋势线",
+  text: "文字",
 };
 
 const QUICK_TERMS = ["楔形底", "扩张三角形", "MTR", "H2 牛旗", "双底牛旗", "衰竭缺口"];
@@ -447,6 +472,57 @@ function drawAnnotation(
     );
     cx.closePath();
     cx.fill();
+  } else if (
+    ann.tool === "text" &&
+    p.x !== undefined &&
+    p.y !== undefined &&
+    p.text
+  ) {
+    const baseSize = p.font_size || 14;
+    const scaleFactor = Math.max(0.85, Math.min(1.35, w / 900));
+    const fontSize = Math.max(12, Math.round(baseSize * scaleFactor));
+    const lineHeight = Math.round(fontSize * 1.38);
+    cx.font = `600 ${fontSize}px -apple-system, "PingFang SC", "Helvetica Neue", sans-serif`;
+    cx.textAlign = "left";
+    cx.textBaseline = "top";
+
+    const lines = p.text.split("\n");
+    let maxLineW = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const mw = cx.measureText(lines[i]).width;
+      if (mw > maxLineW) maxLineW = mw;
+    }
+    const padX = 8;
+    const padY = 5;
+    const boxW = maxLineW + padX * 2;
+    const boxH = lines.length * lineHeight + padY * 2;
+    const drawX = Math.max(6, Math.min(w - boxW - 6, p.x * w));
+    const drawY = Math.max(6, Math.min(h - boxH - 6, p.y * h));
+    const r = 6;
+
+    cx.globalAlpha = 0.94;
+    cx.fillStyle = "#FFFFFF";
+    cx.beginPath();
+    cx.moveTo(drawX + r, drawY);
+    cx.lineTo(drawX + boxW - r, drawY);
+    cx.quadraticCurveTo(drawX + boxW, drawY, drawX + boxW, drawY + r);
+    cx.lineTo(drawX + boxW, drawY + boxH - r);
+    cx.quadraticCurveTo(drawX + boxW, drawY + boxH, drawX + boxW - r, drawY + boxH);
+    cx.lineTo(drawX + r, drawY + boxH);
+    cx.quadraticCurveTo(drawX, drawY + boxH, drawX, drawY + boxH - r);
+    cx.lineTo(drawX, drawY + r);
+    cx.quadraticCurveTo(drawX, drawY, drawX + r, drawY);
+    cx.closePath();
+    cx.fill();
+    cx.lineWidth = 1.25;
+    cx.strokeStyle = ann.color;
+    cx.stroke();
+
+    cx.globalAlpha = 1;
+    cx.fillStyle = ann.color;
+    for (let i = 0; i < lines.length; i++) {
+      cx.fillText(lines[i], drawX + padX, drawY + padY + i * lineHeight);
+    }
   }
   cx.restore();
 }
@@ -492,9 +568,10 @@ function MainWorkspace() {
   const noteSavedHint = signal<string | null>(null);
   const copiedHint = signal(false);
 
-  // Annotation toolbar & canvas state
+  // Annotation toolbar, zoom & inline text state
   const activeTool = signal<ToolKind>("view");
   const activeColor = signal<string>(INK_COLORS[0].hex);
+  const zoomScale = signal<number>(1);
   const canvasSize = signal<{ width: number; height: number }>({ width: 1, height: 1 });
   const draftAnn = signal<{
     tool: ToolKind;
@@ -502,6 +579,8 @@ function MainWorkspace() {
     stroke_width: number;
     payload: AnnotationPayload;
   } | null>(null);
+  const pendingTextPos = signal<{ x: number; y: number } | null>(null);
+  const pendingTextValue = signal("");
 
   // Theme preference & Wide-Screen Topic Guide (⌘G)
   const themePref = signal<ThemePref>("system");
@@ -512,6 +591,8 @@ function MainWorkspace() {
 
   let paletteInputRef: InputRef | null = null;
   let topicInputRef: InputRef | null = null;
+  let textInputRef: InputRef | null = null;
+  let scrollRef: ScrollRef | null = null;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
   let paletteTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -713,10 +794,61 @@ function MainWorkspace() {
     }
   }
 
+  function applyZoom(nextScale: number, animated = true) {
+    const clamped = Math.max(1, Math.min(4, Math.round(nextScale * 100) / 100));
+    zoomScale.set(clamped);
+    scrollRef?.zoomTo({ scale: clamped, animated });
+  }
+
+  function zoomIn() {
+    const cur = zoomScale();
+    const next = ZOOM_STEPS.find((s) => s > cur + 0.01) ?? 4;
+    applyZoom(next, true);
+  }
+
+  function zoomOut() {
+    const cur = zoomScale();
+    let prev = 1;
+    for (let i = ZOOM_STEPS.length - 1; i >= 0; i--) {
+      if (ZOOM_STEPS[i] < cur - 0.01) {
+        prev = ZOOM_STEPS[i];
+        break;
+      }
+    }
+    applyZoom(prev, true);
+  }
+
+  function resetZoom() {
+    applyZoom(1, true);
+  }
+
+  function cancelTextAnnotation() {
+    pendingTextPos.set(null);
+    pendingTextValue.set("");
+  }
+
+  function commitTextAnnotation() {
+    const pos = pendingTextPos();
+    const text = pendingTextValue().trim();
+    pendingTextPos.set(null);
+    pendingTextValue.set("");
+    if (!pos || !text) return;
+    saveDraftAnnotation({
+      tool: "text",
+      color: activeColor(),
+      stroke_width: 14,
+      payload: { x: pos.x, y: pos.y, text, font_size: 14 },
+    });
+  }
+
   async function openPage(fileName: string, filePage: number) {
     selectedFile.set(fileName);
     selectedPage.set(filePage);
     draftAnn.set(null);
+    cancelTextAnnotation();
+    if (zoomScale() !== 1) {
+      applyZoom(1, false);
+    }
     noteSavedHint.set(null);
     noteDirty.set(false);
     try {
@@ -1040,6 +1172,25 @@ function MainWorkspace() {
           },
           { type: "separator" },
           {
+            label: "放大图页",
+            shortcut: "mod+=",
+            when: "always",
+            onSelect: () => zoomIn(),
+          },
+          {
+            label: "缩小图页",
+            shortcut: "mod+-",
+            when: "always",
+            onSelect: () => zoomOut(),
+          },
+          {
+            label: "实际大小 (100%)",
+            shortcut: "mod+0",
+            when: "always",
+            onSelect: () => resetZoom(),
+          },
+          { type: "separator" },
+          {
             label: "外观",
             submenu: [
               {
@@ -1081,8 +1232,13 @@ function MainWorkspace() {
       "mod+s": () => saveNote(),
       "mod+\\": () => showSidebar.update((v) => !v),
       "mod+i": () => showInspector.update((v) => !v),
+      "mod+=": () => zoomIn(),
+      "mod+-": () => zoomOut(),
+      "mod+0": () => resetZoom(),
       escape: () => {
-        if (topicsOpen()) {
+        if (pendingTextPos()) {
+          cancelTextAnnotation();
+        } else if (topicsOpen()) {
           topicsOpen.set(false);
         } else if (paletteOpen()) {
           paletteOpen.set(false);
@@ -1169,15 +1325,34 @@ function MainWorkspace() {
     { when: "notEditing", repeat: true, overFocused: "pointer" }
   );
 
-  // Quick tool switch 1-6 & Undo when not editing
+  // Quick tool switch 1-7 & Undo when not editing
   keymap.bind(
     {
-      "1": () => activeTool.set("view"),
-      "2": () => activeTool.set("pen"),
-      "3": () => activeTool.set("highlighter"),
-      "4": () => activeTool.set("rect"),
-      "5": () => activeTool.set("arrow"),
-      "6": () => activeTool.set("line"),
+      "1": () => {
+        cancelTextAnnotation();
+        activeTool.set("view");
+      },
+      "2": () => {
+        cancelTextAnnotation();
+        activeTool.set("pen");
+      },
+      "3": () => {
+        cancelTextAnnotation();
+        activeTool.set("highlighter");
+      },
+      "4": () => {
+        cancelTextAnnotation();
+        activeTool.set("rect");
+      },
+      "5": () => {
+        cancelTextAnnotation();
+        activeTool.set("arrow");
+      },
+      "6": () => {
+        cancelTextAnnotation();
+        activeTool.set("line");
+      },
+      "7": () => activeTool.set("text"),
       "mod+z": () => undoLastAnnotation(),
     },
     { when: "notEditing" }
@@ -1209,7 +1384,7 @@ function MainWorkspace() {
             >
               <Text
                 class="text-[13px] font-semibold tracking-tight text-[#09090B] dark:text-[#FAFAFA]"
-                numberOfLines={1}
+                style={{ numberOfLines: 1 }}
               >
                 BPA 图表百科
               </Text>
@@ -1402,9 +1577,9 @@ function MainWorkspace() {
                                   ? "flex-1 min-w-0 text-[12px] font-medium text-[#1D4ED8] dark:text-[#93C5FD]"
                                   : "flex-1 min-w-0 text-[12px] font-medium text-[#09090B] dark:text-[#FAFAFA]"
                               }
-                              numberOfLines={1}
+                              style={{ numberOfLines: 1 }}
                             >
-                              {item().section_title}
+                              {item().page_title || item().section_title}
                             </Text>
                             <View class="flex-row items-center gap-1.5 shrink-0">
                               <MatchBadge
@@ -1421,9 +1596,11 @@ function MainWorkspace() {
                           </View>
                           <Text
                             class="mt-1 text-[11px] leading-relaxed text-[#71717A] dark:text-[#A1A1AA]"
-                            numberOfLines={2}
+                            style={{ numberOfLines: 2 }}
                           >
-                            {item().snippet}
+                            {item().page_title && item().page_title !== item().section_title
+                              ? `${item().section_title}${item().snippet ? ` · ${item().snippet}` : ""}`
+                              : item().snippet}
                           </Text>
                         </View>
                       );
@@ -1460,7 +1637,7 @@ function MainWorkspace() {
                                   ? "flex-1 min-w-0 text-[12px] font-medium text-[#1D4ED8] dark:text-[#93C5FD]"
                                   : "flex-1 min-w-0 text-[12px] text-[#09090B] dark:text-[#FAFAFA]"
                               }
-                              numberOfLines={1}
+                              style={{ numberOfLines: 1 }}
                             >
                               {item().section_title}
                             </Text>
@@ -1510,7 +1687,7 @@ function MainWorkspace() {
                           <View class="flex-row items-center justify-between gap-2">
                             <Text
                               class="flex-1 min-w-0 text-[12px] font-medium text-[#09090B] dark:text-[#FAFAFA]"
-                              numberOfLines={1}
+                              style={{ numberOfLines: 1 }}
                             >
                               {item().section_title}
                             </Text>
@@ -1562,7 +1739,7 @@ function MainWorkspace() {
                         <View class="flex-row items-center justify-between gap-2">
                           <Text
                             class="flex-1 min-w-0 text-[12px] font-medium text-[#09090B] dark:text-[#FAFAFA]"
-                            numberOfLines={1}
+                            style={{ numberOfLines: 1 }}
                           >
                             {item().section_title || item().file_name}
                           </Text>
@@ -1573,7 +1750,7 @@ function MainWorkspace() {
                             {`P.${item().book_page}`}
                           </Text>
                         </View>
-                        <Text class="mt-1 text-[11px] text-[#71717A]" numberOfLines={1}>
+                        <Text class="mt-1 text-[11px] text-[#71717A]" style={{ numberOfLines: 1 }}>
                           {`${item().ann_count} 条标注${item().note_preview ? " · " + item().note_preview : ""}`}
                         </Text>
                       </View>
@@ -1649,7 +1826,7 @@ function MainWorkspace() {
             }
             <Text
               class="flex-1 min-w-0 text-[13px] font-medium tracking-tight text-[#09090B] dark:text-[#FAFAFA]"
-              numberOfLines={1}
+              style={{ numberOfLines: 1 }}
             >
               {() => pageInfo()?.section_title || "未选择图页"}
             </Text>
@@ -1752,10 +1929,23 @@ function MainWorkspace() {
         {/* Chart Viewport + Floating Studio Dock */}
         <View class="flex-1 min-w-0 relative overflow-hidden">
           <Scroll
+            ref={(r) => {
+              scrollRef = r;
+            }}
             class="flex-1"
             minimumZoomScale={1}
-            maximumZoomScale={3}
+            maximumZoomScale={4}
+            zoomable
+            centerContent
             scrollable={activeTool() === "view"}
+            onScroll={(e) => {
+              if (
+                typeof e.zoomScale === "number" &&
+                Math.abs(e.zoomScale - zoomScale()) > 0.01
+              ) {
+                zoomScale.set(Math.round(e.zoomScale * 100) / 100);
+              }
+            }}
           >
             <View class="flex-1 px-6 pt-5 pb-20 items-center justify-center">
               {() => {
@@ -1777,18 +1967,25 @@ function MainWorkspace() {
                       boxShadow: "0 2px 12px rgba(0,0,0,0.05), 0 1px 2px rgba(0,0,0,0.04)",
                     }}
                     onLayout={(e) => {
-                      if (e.bounds.width > 0 && e.bounds.height > 0) {
-                        canvasSize.set({ width: e.bounds.width, height: e.bounds.height });
+                      if (e.bounds.size.width > 0 && e.bounds.size.height > 0) {
+                        canvasSize.set({ width: e.bounds.size.width, height: e.bounds.size.height });
                       }
                     }}
                   >
                     <Image
-                      src={buildPageUrl(f, p, 1800)}
+                      src={buildPageUrl(f, p, zoomScale() > 1.25 ? 3200 : 1800)}
                       class="w-full h-full object-contain"
                     />
                     <Canvas
                       class="absolute inset-0 w-full h-full"
-                      style={{ cursor: activeTool() === "view" ? "default" : "crosshair" }}
+                      style={{
+                        cursor:
+                          activeTool() === "view"
+                            ? "default"
+                            : activeTool() === "text"
+                              ? "text"
+                              : "crosshair",
+                      }}
                       draw={(cx, size) => {
                         const list = annotations();
                         for (let i = 0; i < list.length; i++) {
@@ -1806,6 +2003,17 @@ function MainWorkspace() {
                         const sz = canvasSize();
                         const nx = Math.max(0, Math.min(1, e.locationX / sz.width));
                         const ny = Math.max(0, Math.min(1, e.locationY / sz.height));
+                        if (tool === "text") {
+                          if (pendingTextPos() && pendingTextValue().trim()) {
+                            commitTextAnnotation();
+                          }
+                          pendingTextPos.set({ x: nx, y: ny });
+                          pendingTextValue.set("");
+                          setTimeout(() => {
+                            textInputRef?.focus();
+                          }, 20);
+                          return;
+                        }
                         if (tool === "pen" || tool === "highlighter") {
                           draftAnn.set({
                             tool,
@@ -1849,13 +2057,72 @@ function MainWorkspace() {
                         saveDraftAnnotation(d);
                       }}
                     />
+                    {() => {
+                      const pos = pendingTextPos();
+                      if (!pos) return null;
+                      const sz = canvasSize();
+                      const editorW = 224;
+                      const left = Math.max(
+                        8,
+                        Math.min(Math.max(8, sz.width - editorW - 8), pos.x * sz.width)
+                      );
+                      const top = Math.max(
+                        8,
+                        Math.min(Math.max(8, sz.height - 44), pos.y * sz.height)
+                      );
+                      return (
+                        <View
+                          class="absolute flex-row items-center gap-1 px-2 py-1 rounded-lg bg-white dark:bg-[#18181B] border-[1.5px]"
+                          style={{
+                            left,
+                            top,
+                            width: editorW,
+                            borderColor: activeColor(),
+                            boxShadow: "0 6px 20px rgba(0,0,0,0.16)",
+                          }}
+                        >
+                          <Input
+                            ref={(r) => {
+                              textInputRef = r;
+                            }}
+                            autoFocus
+                            class="flex-1 min-w-0 h-7 text-[12px] text-[#09090B] dark:text-[#FAFAFA] bg-transparent"
+                            placeholder="输入文字标注，回车确认…"
+                            value={pendingTextValue()}
+                            submitBehavior="submit"
+                            onChange={(e) => pendingTextValue.set(e.value)}
+                            onSubmit={() => commitTextAnnotation()}
+                          />
+                          <View
+                            role="button"
+                            tooltip={<Text class="text-[11px]">确认 (↵)</Text>}
+                            onPress={() => commitTextAnnotation()}
+                            class="w-6 h-6 shrink-0 rounded-md items-center justify-center bg-[#09090B] dark:bg-[#FAFAFA] active:scale-[0.94]"
+                          >
+                            <VectorIcon
+                              name="check"
+                              size={12}
+                              color={colorScheme() === "dark" ? "#09090B" : "#FFFFFF"}
+                            />
+                          </View>
+                          <View
+                            role="button"
+                            tooltip={<Text class="text-[11px]">取消 (ESC)</Text>}
+                            onPress={() => cancelTextAnnotation()}
+                            class="w-6 h-6 shrink-0 rounded-md items-center justify-center hover:bg-black/[0.06] dark:hover:bg-white/[0.08] active:scale-[0.94]"
+                          >
+                            <VectorIcon name="x" size={12} color="#71717A" />
+                          </View>
+                        </View>
+                      );
+                    }}
                   </View>
                 );
               }}
             </View>
           </Scroll>
 
-          {/* Floating Bottom Studio Dock (Page Navigation + Annotation Tools) */}
+          {/* Floating Bottom Studio Dock (Page Navigation + Zoom + Annotation Tools) */}
           <View
             class="absolute bottom-4 left-0 right-0 items-center justify-center"
             style={{ pointerEvents: "box-none" }}
@@ -1903,6 +2170,46 @@ function MainWorkspace() {
               {/* Hairline Divider */}
               <View class="w-[1px] h-5 bg-black/[0.08] dark:bg-white/[0.10]" />
 
+              {/* Zoom Controls */}
+              <View class="flex-row items-center gap-0.5">
+                <View
+                  role="button"
+                  disabled={zoomScale() <= 1.01}
+                  tooltip={<Text class="text-[11px]">缩小 (⌘-)</Text>}
+                  onPress={() => zoomOut()}
+                  class="w-7 h-7 rounded-full items-center justify-center hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-30 active:scale-[0.94]"
+                >
+                  <VectorIcon name="minus" size={13} />
+                </View>
+
+                <View
+                  role="button"
+                  tooltip={<Text class="text-[11px]">重置缩放 100% (⌘0)</Text>}
+                  onPress={() => resetZoom()}
+                  class="h-7 px-1.5 rounded-full items-center justify-center hover:bg-black/[0.06] dark:hover:bg-white/[0.08] active:scale-[0.95]"
+                >
+                  <Text
+                    class="text-[11px] font-medium text-[#52525B] dark:text-[#D4D4D8]"
+                    style={{ fontVariant: ["tabular-nums"] }}
+                  >
+                    {() => `${Math.round(zoomScale() * 100)}%`}
+                  </Text>
+                </View>
+
+                <View
+                  role="button"
+                  disabled={zoomScale() >= 3.99}
+                  tooltip={<Text class="text-[11px]">放大看清 K 线 (⌘+)</Text>}
+                  onPress={() => zoomIn()}
+                  class="w-7 h-7 rounded-full items-center justify-center hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-30 active:scale-[0.94]"
+                >
+                  <VectorIcon name="plus" size={13} />
+                </View>
+              </View>
+
+              {/* Hairline Divider */}
+              <View class="w-[1px] h-5 bg-black/[0.08] dark:bg-white/[0.10]" />
+
               {/* Vector Annotation Tools */}
               <View class="flex-row items-center gap-0.5">
                 {TOOLS.map((t) => {
@@ -1911,7 +2218,10 @@ function MainWorkspace() {
                     <View
                       role="button"
                       tooltip={<Text class="text-[11px]">{`${t.label} (${t.keyHint})`}</Text>}
-                      onPress={() => activeTool.set(t.id)}
+                      onPress={() => {
+                        if (t.id !== "text") cancelTextAnnotation();
+                        activeTool.set(t.id);
+                      }}
                       class={
                         active()
                           ? "w-8 h-8 rounded-full items-center justify-center bg-[#09090B] dark:bg-[#FAFAFA] active:scale-[0.95]"
@@ -2111,7 +2421,7 @@ function MainWorkspace() {
                         <View class="pt-1 gap-0.5">
                           <Text
                             class="text-[11px] text-[#71717A] dark:text-[#A1A1AA]"
-                            numberOfLines={1}
+                            style={{ numberOfLines: 1 }}
                           >
                             {info.file_name}
                           </Text>
@@ -2152,24 +2462,26 @@ function MainWorkspace() {
                             本页暂无画布标注
                           </Text>
                           <Text class="text-[11px] text-[#71717A] text-center leading-relaxed">
-                            点击底部工具栏或按数字键 2–6 切换画笔、高亮、框选、箭头与趋势线
+                            点击底部工具栏或按数字键 2–7 切换画笔、高亮、框选、箭头、趋势线与文字
                           </Text>
                         </View>
                       ) : (
                         <Scroll class="flex-1">
                           <View class="gap-1.5">
                             {annotations().map((ann, idx) => (
-                              <View class="flex-row items-center justify-between px-3 py-2 rounded-lg bg-[#FAFAFA] dark:bg-[#18181B] border border-black/[0.05] dark:border-white/[0.06]">
-                                <View class="flex-row items-center gap-2.5 min-w-0">
+                              <View class="flex-row items-center justify-between gap-2 px-3 py-2 rounded-lg bg-[#FAFAFA] dark:bg-[#18181B] border border-black/[0.05] dark:border-white/[0.06]">
+                                <View class="flex-1 flex-row items-center gap-2.5 min-w-0">
                                   <View
                                     class="w-2.5 h-2.5 rounded-full shrink-0"
                                     style={{ backgroundColor: ann.color }}
                                   />
                                   <Text
-                                    class="text-[12px] text-[#09090B] dark:text-[#FAFAFA]"
-                                    style={{ fontVariant: ["tabular-nums"] }}
+                                    class="flex-1 min-w-0 text-[12px] text-[#09090B] dark:text-[#FAFAFA]"
+                                    style={{ fontVariant: ["tabular-nums"], numberOfLines: 1 }}
                                   >
-                                    {`#${idx + 1}  ${TOOL_LABELS[ann.tool]}`}
+                                    {ann.tool === "text" && ann.payload.text
+                                      ? `#${idx + 1}  文字 · ${ann.payload.text}`
+                                      : `#${idx + 1}  ${TOOL_LABELS[ann.tool]}`}
                                   </Text>
                                 </View>
                                 <View
@@ -2372,9 +2684,9 @@ function MainWorkspace() {
                                     ? "flex-1 min-w-0 text-[13px] font-medium text-[#1D4ED8] dark:text-[#93C5FD]"
                                     : "flex-1 min-w-0 text-[13px] font-medium text-[#09090B] dark:text-[#FAFAFA]"
                                 }
-                                numberOfLines={1}
+                                style={{ numberOfLines: 1 }}
                               >
-                                {item.section_title}
+                                {item.page_title || item.section_title}
                               </Text>
                               <View class="flex-row items-center gap-1.5 shrink-0">
                                 <MatchBadge
@@ -2391,9 +2703,11 @@ function MainWorkspace() {
                             </View>
                             <Text
                               class="mt-0.5 text-[11px] text-[#71717A] dark:text-[#A1A1AA]"
-                              numberOfLines={1}
+                              style={{ numberOfLines: 1 }}
                             >
-                              {item.snippet}
+                              {item.page_title && item.page_title !== item.section_title
+                                ? `${item.section_title}${item.snippet ? ` · ${item.snippet}` : ""}`
+                                : item.snippet}
                             </Text>
                           </View>
                         );
@@ -2539,7 +2853,7 @@ function MainWorkspace() {
                             ? "flex-1 min-w-0 text-[12.5px] font-medium leading-snug text-[#1D4ED8] dark:text-[#93C5FD]"
                             : "flex-1 min-w-0 text-[12.5px] leading-snug text-[#09090B] dark:text-[#FAFAFA]"
                         }
-                        numberOfLines={2}
+                        style={{ numberOfLines: 2 }}
                       >
                         {entry.label}
                       </Text>
@@ -2620,7 +2934,7 @@ function MainWorkspace() {
                                       ? "flex-1 min-w-0 text-[12px] font-medium text-[#1D4ED8] dark:text-[#93C5FD]"
                                       : "flex-1 min-w-0 text-[12px] text-[#09090B] dark:text-[#FAFAFA]"
                                   }
-                                  numberOfLines={1}
+                                  style={{ numberOfLines: 1 }}
                                 >
                                   {cat.name}
                                 </Text>
@@ -2689,7 +3003,7 @@ function MainWorkspace() {
                             <View class="flex-row items-center gap-2.5 min-w-0">
                               <Text
                                 class="text-[14px] font-semibold tracking-tight text-[#09090B] dark:text-[#FAFAFA]"
-                                numberOfLines={1}
+                                style={{ numberOfLines: 1 }}
                               >
                                 {activeCat.name}
                               </Text>

@@ -442,6 +442,7 @@ class SearchEngine:
         self.user_store = UserDataStore(USER_DB_PATH)
         conn = self._conn()
         row = conn.execute("SELECT value FROM meta WHERE key = 'pdf_dir'").fetchone()
+        self._cover_page_ids = self._load_cover_page_ids(conn)
         conn.close()
         env_pdf_dir = os.environ.get("BPA_PDF_DIR", "").strip()
         if env_pdf_dir and Path(env_pdf_dir).exists():
@@ -450,6 +451,55 @@ class SearchEngine:
             self.pdf_dir = Path(row[0])
         else:
             self.pdf_dir = ROOT_DIR.parent
+
+    @classmethod
+    def _load_cover_page_ids(cls, conn: sqlite3.Connection) -> set[int]:
+        """Identify chapter/section divider cover pages & TOC pages so search ranks real chart pages first."""
+        cover_ids: set[int] = set()
+        section_keys = {
+            (r["file_name"], int(r["file_page"]))
+            for r in conn.execute("SELECT file_name, file_page FROM sections").fetchall()
+        }
+        for r in conn.execute(
+            "SELECT id, file_name, file_page, book_page, section_title, raw_text FROM pages"
+        ):
+            pid = int(r["id"])
+            book_page = int(r["book_page"])
+            if book_page <= 12:
+                cover_ids.add(pid)
+                continue
+            if (r["file_name"], int(r["file_page"])) in section_keys:
+                cleaned = cls._clean_page_text(r["raw_text"] or "")
+                norm_text = re.sub(r"\s+", "", cleaned)
+                norm_sec = re.sub(r"\s+", "", r["section_title"] or "")
+                if len(norm_text) <= 40 or norm_text == norm_sec:
+                    cover_ids.add(pid)
+        return cover_ids
+
+    @staticmethod
+    def _clean_page_text(raw_text: str) -> str:
+        """Strip recurring footer boilerplate (@喻无为 / 返回目录页提示) from extracted PDF text."""
+        lines = []
+        for line in (raw_text or "").splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            if s.startswith("@喻无为") or "点击这里可以返回目录页" in s or "本文档免费开源" in s:
+                continue
+            lines.append(s)
+        return "\n".join(lines)
+
+    @classmethod
+    def _extract_page_title(cls, raw_text: str, section_title: str) -> str:
+        """Extract the specific chart title (first meaningful caption line) for a page."""
+        cleaned = cls._clean_page_text(raw_text)
+        lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+        if not lines:
+            return section_title
+        first = lines[0]
+        if len(first) > 72:
+            return first[:72] + "…"
+        return first
 
     def _conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
@@ -577,11 +627,16 @@ class SearchEngine:
         conn.close()
         return items
 
-    @staticmethod
-    def _make_snippet(text: str, terms: list[str], max_len: int = 120) -> str:
-        clean = re.sub(r"\s+", " ", text).strip()
+    @classmethod
+    def _make_snippet(cls, text: str, terms: list[str], max_len: int = 120, page_title: str = "") -> str:
+        cleaned_lines = cls._clean_page_text(text)
+        clean = re.sub(r"\s+", " ", cleaned_lines).strip()
         if not clean:
             return ""
+        if page_title and clean.startswith(page_title) and len(clean) > len(page_title) + 8:
+            body_only = clean[len(page_title):].lstrip(" ：:·-，,")
+            if body_only:
+                clean = body_only
         pos = -1
         for t in terms:
             idx = clean.lower().find(t.lower())
@@ -655,15 +710,16 @@ class SearchEngine:
             }
 
         terms = [t for t in re.split(r"\s+", q) if t]
+        candidate_k = max(limit * 3, 120)
         conn = self._conn()
-        fts_hits = self._fts_search(conn, terms, limit=max(limit * 2, 60))
+        fts_hits = self._fts_search(conn, terms, limit=candidate_k)
         fts_set = {pid for pid, _ in fts_hits}
 
         use_semantic = mode == "hybrid" and self.vector_engine.available
         vec_hits: list[tuple[int, float]] = []
         vec_map: dict[int, float] = {}
         if use_semantic:
-            vec_hits = self.vector_engine.search(q, top_k=max(limit * 2, 60))
+            vec_hits = self.vector_engine.search(q, top_k=candidate_k)
             vec_map = {pid: score for pid, score in vec_hits}
 
         if use_semantic and vec_hits:
@@ -673,15 +729,20 @@ class SearchEngine:
                 rrf[pid] = rrf.get(pid, 0.0) + 1.2 / (k_const + rank)
             for rank, (pid, _) in enumerate(vec_hits, start=1):
                 rrf[pid] = rrf.get(pid, 0.0) + 1.0 / (k_const + rank)
-            ranked_ids = [pid for pid, _ in sorted(rrf.items(), key=lambda x: -x[1])[:limit]]
+            ordered_all = [pid for pid, _ in sorted(rrf.items(), key=lambda x: -x[1])]
             score_map = rrf
             actual_mode = "hybrid"
             semantic_used = True
         else:
-            ranked_ids = [pid for pid, _ in fts_hits[:limit]]
+            ordered_all = [pid for pid, _ in fts_hits]
             score_map = dict(fts_hits)
             actual_mode = "fts"
             semantic_used = False
+
+        # Prioritize specific K-line chart pages over chapter cover / TOC pages
+        chart_ids = [pid for pid in ordered_all if pid not in self._cover_page_ids]
+        cover_ids = [pid for pid in ordered_all if pid in self._cover_page_ids]
+        ranked_ids = (chart_ids + cover_ids)[:limit]
 
         results = []
         if ranked_ids:
@@ -707,6 +768,7 @@ class SearchEngine:
                     match_type = "semantic"
                 else:
                     match_type = "fts"
+                page_title = self._extract_page_title(r["raw_text"], r["section_title"])
                 results.append(
                     {
                         "id": pid,
@@ -714,7 +776,9 @@ class SearchEngine:
                         "file_page": int(r["file_page"]),
                         "book_page": int(r["book_page"]),
                         "section_title": r["section_title"],
-                        "snippet": self._make_snippet(r["raw_text"], terms),
+                        "page_title": page_title,
+                        "is_cover": pid in self._cover_page_ids,
+                        "snippet": self._make_snippet(r["raw_text"], terms, page_title=page_title),
                         "score": round(float(score_map.get(pid, 0.0)), 4),
                         "match_type": match_type,
                         "semantic_score": round(float(vec_map[pid]), 3) if in_vec else None,
@@ -772,7 +836,7 @@ class SearchEngine:
         if not pdf_path.exists() or pdf_path.suffix.lower() != ".pdf":
             raise FileNotFoundError(f"PDF not found: {safe_name}")
 
-        width = max(800, min(2400, int(width)))
+        width = max(800, min(4000, int(width)))
         cache_key = (safe_name, int(file_page), width)
         cached = self.image_cache.get(cache_key)
         if cached is not None:
