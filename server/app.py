@@ -16,6 +16,7 @@ import select
 import signal
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -31,6 +32,7 @@ USER_DB_PATH = DATA_DIR / "user_notes.db"
 TOPICS_PATH = DATA_DIR / "topics.json"
 VECTORS_PATH = DATA_DIR / "vectors_text.f16"
 VECTORS_META_PATH = DATA_DIR / "vectors_text.meta.json"
+WORKER_SCRIPT = Path(__file__).resolve().parent / "embed_worker.py"
 MUTOOL_BIN = "/opt/homebrew/bin/mutool" if Path("/opt/homebrew/bin/mutool").exists() else "mutool"
 
 MAX_IMAGE_CACHE = 24
@@ -349,20 +351,19 @@ class UserDataStore:
 
 
 class OptionalVectorEngine:
-    """Lazy-loaded offline vector search using data/vectors_text.f16 (float16)."""
+    """Subprocess-isolated offline vector search with automatic idle memory release."""
 
-    def __init__(self) -> None:
+    def __init__(self, idle_unload_secs: float = 300.0) -> None:
         self.available = False
         self._lock = threading.Lock()
-        self._vectors = None
         self._meta = None
-        self._model = None
-        self._last_used = 0.0
-        self._idle_unload_secs = 300.0
+        self._proc: subprocess.Popen[str] | None = None
+        self._idle_unload_secs = float(os.environ.get("BPA_EMBED_IDLE_SECS", idle_unload_secs))
+        self._last_error: str | None = None
         self.refresh_availability()
 
     def refresh_availability(self) -> None:
-        if VECTORS_PATH.exists() and VECTORS_META_PATH.exists():
+        if VECTORS_PATH.exists() and VECTORS_META_PATH.exists() and WORKER_SCRIPT.exists():
             try:
                 self._meta = json.loads(VECTORS_META_PATH.read_text(encoding="utf-8"))
                 self.available = True
@@ -371,65 +372,119 @@ class OptionalVectorEngine:
                 pass
         self.available = False
 
+    def _reap_if_exited(self) -> None:
+        if self._proc is not None and self._proc.poll() is not None:
+            try:
+                self._proc.wait(timeout=0.5)
+            except Exception:
+                pass
+            self._proc = None
+
     def status(self) -> dict:
         if not self.available:
             self.refresh_availability()
+        with self._lock:
+            self._reap_if_exited()
+            loaded = self._proc is not None
         return {
             "semantic_ready": self.available,
-            "model_loaded": self._model is not None,
+            "model_loaded": loaded,
             "meta": self._meta or {},
         }
 
-    def _ensure_loaded(self) -> bool:
-        if not self.available:
-            self.refresh_availability()
-        if not self.available:
-            return False
+    def _start_worker_locked(self) -> subprocess.Popen[str]:
+        self._reap_if_exited()
+        if self._proc is not None:
+            return self._proc
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(WORKER_SCRIPT),
+                "--vectors",
+                str(VECTORS_PATH),
+                "--meta",
+                str(VECTORS_META_PATH),
+                "--idle-secs",
+                str(self._idle_unload_secs),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+        )
+        ready_line = proc.stdout.readline() if proc.stdout else ""
+        if not ready_line:
+            proc.kill()
+            proc.wait(timeout=2)
+            raise RuntimeError("Embed worker exited before becoming ready")
+        ready = json.loads(ready_line)
+        if not ready.get("ready"):
+            proc.kill()
+            proc.wait(timeout=2)
+            raise RuntimeError(f"Embed worker failed to start: {ready}")
+        self._proc = proc
+        return proc
+
+    def shutdown(self) -> None:
         with self._lock:
-            self._last_used = time.time()
-            if self._vectors is None:
-                import numpy as np
-
-                dims = int(self._meta["dims"])
-                rows = int(self._meta["rows"])
-                raw = np.fromfile(str(VECTORS_PATH), dtype=np.float16)
-                self._vectors = raw.reshape(rows, dims).astype(np.float32)
-            if self._model is None:
-                os.environ.setdefault("HF_HUB_OFFLINE", "1")
-                os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
-                from sentence_transformers import SentenceTransformer
-
-                model_name = self._meta.get("model", "google/embeddinggemma-2")
+            proc = self._proc
+            self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                if proc.stdin:
+                    try:
+                        proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+                        proc.stdin.flush()
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+                proc.wait(timeout=2.0)
+        except Exception:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.0)
+            except Exception:
                 try:
-                    self._model = SentenceTransformer(
-                        model_name, trust_remote_code=True, local_files_only=True
-                    )
+                    proc.kill()
                 except Exception:
-                    self._model = SentenceTransformer(model_name, trust_remote_code=True)
-            return True
+                    pass
 
     def search(self, query: str, top_k: int = 50) -> list[tuple[int, float]]:
         if not self.available:
             return []
-        try:
-            self._ensure_loaded()
-            import numpy as np
-
-            dims = int(self._meta["dims"])
-            q_vec = self._model.encode([query], normalize_embeddings=True)[0]
-            q_vec = np.asarray(q_vec[:dims], dtype=np.float32)
-            norm = float(np.linalg.norm(q_vec))
-            if norm > 0:
-                q_vec /= norm
-            scores = self._vectors @ q_vec
-            k = min(top_k, len(scores))
-            idx = np.argpartition(-scores, k - 1)[:k]
-            idx = idx[np.argsort(-scores[idx])]
-            self._last_error = None
-            return [(int(i), float(scores[i])) for i in idx]
-        except Exception as exc:
-            self._last_error = str(exc)
-            return []
+        with self._lock:
+            for attempt in range(2):
+                try:
+                    proc = self._start_worker_locked()
+                    assert proc.stdin is not None and proc.stdout is not None
+                    proc.stdin.write(json.dumps({"query": query, "top_k": int(top_k)}, ensure_ascii=False) + "\n")
+                    proc.stdin.flush()
+                    resp_line = proc.stdout.readline()
+                    if not resp_line:
+                        self._reap_if_exited()
+                        if self._proc is not None:
+                            self._proc.kill()
+                            self._proc.wait(timeout=1)
+                            self._proc = None
+                        if attempt == 0:
+                            continue
+                        raise RuntimeError("Embed worker closed unexpectedly")
+                    resp = json.loads(resp_line)
+                    if not resp.get("ok"):
+                        raise RuntimeError(resp.get("error", "Unknown embed worker error"))
+                    self._last_error = None
+                    return [(int(pid), float(score)) for pid, score in resp.get("hits", [])]
+                except Exception as exc:
+                    self._last_error = str(exc)
+                    self._reap_if_exited()
+                    if attempt == 0 and self._proc is None:
+                        continue
+                    return []
+        return []
 
 
 class SearchEngine:
@@ -987,7 +1042,7 @@ def make_handler(engine: SearchEngine):
     return Handler
 
 
-def _start_parent_watchdog(parent_pid: int, server: ThreadingHTTPServer) -> None:
+def _start_parent_watchdog(parent_pid: int, server: ThreadingHTTPServer, on_exit=None) -> None:
     """Exit server automatically when the parent GUI process quits (Cmd+Q or crash)."""
     if parent_pid <= 1:
         return
@@ -1010,6 +1065,11 @@ def _start_parent_watchdog(parent_pid: int, server: ThreadingHTTPServer) -> None
         except (OSError, ProcessLookupError):
             pass
         finally:
+            if on_exit is not None:
+                try:
+                    on_exit()
+                except Exception:
+                    pass
             try:
                 server.shutdown()
             except Exception:
@@ -1030,13 +1090,14 @@ def main() -> None:
     server = ThreadingHTTPServer((args.host, args.port), make_handler(engine))
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
     if args.parent_pid > 1:
-        _start_parent_watchdog(args.parent_pid, server)
+        _start_parent_watchdog(args.parent_pid, server, on_exit=engine.vector_engine.shutdown)
     print(f"BPA Server listening on http://{args.host}:{args.port} (MuPDF: {MUTOOL_BIN})", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        engine.vector_engine.shutdown()
         server.server_close()
 
 
